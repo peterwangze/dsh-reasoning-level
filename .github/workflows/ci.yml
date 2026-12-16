@@ -62,7 +62,9 @@ jobs:
       - name: Package release artifact
         run: |
           mkdir -p dist
-          tar --exclude=.git --exclude=node_modules -czf dist/dsh-reasoning-level-${GITHUB_REF_NAME}.tar.gz .
+          # dist/ 是本次产物目录：必须排除，否则 tar 归档时会读到自己正在写入的 tar
+          # （v0.12.0 tag 首次触发即因此报 "file changed as we read it" 并失败）。
+          tar --exclude=.git --exclude=node_modules --exclude=dist -czf dist/dsh-reasoning-level-${GITHUB_REF_NAME}.tar.gz .
           sha256sum dist/dsh-reasoning-level-${GITHUB_REF_NAME}.tar.gz > dist/SHA256SUMS.txt
       - name: Create release
         uses: softprops/action-gh-release@v2
