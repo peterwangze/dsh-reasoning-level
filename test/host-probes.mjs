@@ -33,6 +33,12 @@ import vm from 'node:vm'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { HOST_EVENTS, HOST_LOADER_SEAM, HOST_REMOTE_CONTRACT, HOST_PROVENANCE } from '../lib/host-compat.js'
+// F7 单源：版本解析/比较只在 lib/host-capabilities.js 维护一处，本模块 re-export
+// compareVersions（既有消费方名字不变），禁止再写本地副本（双写会漂移）。
+import {
+  compareHostVersions as compareVersions,
+  parseHostVersion as parseVersion,
+} from '../lib/host-capabilities.js'
 
 export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -339,37 +345,10 @@ const CONTROLLER_OF = {
 // ── 代次窗口判据（MAINT-049）──────────────────────────────────────────────
 // HOST_REMOTE_CONTRACT.methods 的 since/until 是半开区间 [since, until)：
 // since 缺省 = 基线代次即存在；until 缺省 = 至今存在；until 命中 = 该代次已移除。
-// 比较器只服务宿主实际版本形态 `x.y.z(-rc.n)`（语义三元组 + 可选预发布逐段比较）。
-function parseVersion(value) {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(value))
-  if (match === null) return null
-  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] !== undefined ? match[4].split('.') : [] }
-}
-
-export function compareVersions(a, b) {
-  const pa = parseVersion(a)
-  const pb = parseVersion(b)
-  if (pa === null || pb === null) return String(a) === String(b) ? 0 : (String(a) < String(b) ? -1 : 1)
-  for (let i = 0; i < 3; i += 1) {
-    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1
-  }
-  if (pa.pre.length === 0 && pb.pre.length === 0) return 0
-  if (pa.pre.length === 0) return 1   // 正式版 > 预发布
-  if (pb.pre.length === 0) return -1
-  const len = Math.max(pa.pre.length, pb.pre.length)
-  for (let i = 0; i < len; i += 1) {
-    const x = pa.pre[i]
-    const y = pb.pre[i]
-    if (x === undefined) return -1
-    if (y === undefined) return 1
-    const nx = /^\d+$/.test(x)
-    const ny = /^\d+$/.test(y)
-    if (nx && ny) {
-      if (Number(x) !== Number(y)) return Number(x) < Number(y) ? -1 : 1
-    } else if (x !== y) return x < y ? -1 : 1
-  }
-  return 0
-}
+// 比较器只服务宿主实际版本形态 `x.y.z(-rc.n)`（语义三元组 + 可选预发布逐段比较）；
+// 实现单源在 lib/host-capabilities.js（parseHostVersion / compareHostVersions），
+// 本模块仅 re-export compareVersions 供既有测试/doctor 消费。
+export { compareVersions }
 
 /**
  * 方法在给定宿主版本是否应在场：true/false；版本未知（undefined/空）= null。
