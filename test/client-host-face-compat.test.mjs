@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import vm from 'node:vm'
 import { HOST_REMOTE_CONTRACT } from '../lib/host-compat.js'
+import { HOST_CAPABILITIES } from '../lib/host-capabilities.js'
 import { isStructuredFaceError, loadClientFactory } from './host-probes.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -189,6 +190,28 @@ function findText(node, needle, depth = 0) {
   if (typeof node.props?.message === 'string' && node.props.message.includes(needle)) return true
   for (const child of node.children ?? []) if (findText(child, needle, depth + 1)) return true
   return findText(node.props?.children, needle, depth + 1)
+}
+
+/** 深度优先查找第一个满足断言的元素（用于断言行级 className，如缺失/未知行）。 */
+function findElement(node, predicate, depth = 0) {
+  if (node === null || node === undefined || typeof node !== 'object' || depth > 40) return null
+  if (predicate(node)) return node
+  for (const child of node.children ?? []) {
+    const hit = findElement(child, predicate, depth + 1)
+    if (hit !== null) return hit
+  }
+  return findElement(node.props?.children, predicate, depth + 1)
+}
+
+/** 未渲染树的文本内容（元素 props.children 与 children 数组都算）。 */
+function textContent(node, depth = 0) {
+  if (node === null || node === undefined || depth > 40) return ''
+  if (typeof node === 'string') return node
+  if (typeof node !== 'object') return ''
+  const parts = []
+  for (const child of node.children ?? []) parts.push(textContent(child, depth + 1))
+  parts.push(textContent(node.props?.children, depth + 1))
+  return parts.join('')
 }
 
 function findButton(node, label) {
@@ -554,12 +577,29 @@ function feedFetch(feed) {
     : { ok: true, status: 200, json: async () => ({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
 }
 
+/** stats 端点桩：给定统计载荷（models feed 仍返回空目录，不影响能力矩阵断言）。 */
+function statsFetchOf(stats) {
+  return async (url) => (url === '/reasoning-level-models'
+    ? { ok: true, status: 200, json: async () => ({ version: 1, routes: [], models: [], params: [], modalities: [] }) }
+    : { ok: true, status: 200, json: async () => stats })
+}
+
 function diagnosticsTreeOf(tree) {
   const components = []
   collectComponents(tree, components)
   const diagnostics = components.find(([name]) => name === 'DiagnosticsPanel')
   assert.ok(diagnostics, 'DiagnosticsPanel must be reachable')
   return diagnostics[1](diagnostics[2])
+}
+
+/** 渲染页面到 loaded 态并返回诊断面板树（两次渲染固定 React 桩的 effect 时序）。 */
+async function diagnosticsTreeAfterLoad(factoryExports, ctx) {
+  const { pageTag, pageProps } = pageOf(factoryExports, ctx)
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  await sleep(30)
+  return { tree, diagnosticsTree: diagnosticsTreeOf(tree) }
 }
 
 test('(MAINT-049) 0.3.0 形态：remote.models.catalog 信封归一为 {groups,failures}（failures 透传），探测按钮可用 — // TDD-GUARD-MAINT-049', async () => {
@@ -820,4 +860,326 @@ test('(MAINT-049 NIT) 页面刷新一并重拉模型目录：onRefresh 必须同
   // 因此 onRefresh() 返回时计数必须 +1（不靠等待定时器，避免假绿）。
   header[2].onRefresh()
   assert.equal(countCatalogCalls(), before + 1, 'refresh() 必须重拉目录（否则目录失败告警只能靠重挂载页面消失）')
+})
+
+// ── FEAT-010 切片 B：诊断页宿主能力矩阵（宿主上报 + 客户端自报）────────────
+// 权威设计：docs/host-compat/design-0.12.0.md §3.3。宿主侧矩阵（另三平面）由
+// lib/index.js 投影进 stats.contractHealth.hostCapabilities；client-remote 三行
+// 由页面用本地常量表 + facesSnapshot 自报。判据：
+//  · 有数据 → 卡片 + 行 + 三态汇总，缺失行 rl-status-bad、未知行中性样式；
+//  · 无数据（旧宿主）→ 明确「宿主未上报能力矩阵（旧宿主）」，不得空白；
+//  · 0.3.0 → modelCatalog 行命中 remote.models.catalog；0.2.x → legacy 绑定；
+//  · inject 名单未全解析 → clientInject 行缺失并点名未解析命名空间。
+const HOST_CAPABILITY_MATRIX = {
+  rows: [
+    { id: 'settingsStorage', title: '设置存储服务', plane: 'host-service', level: 'required', detected: 'present', detail: 'settings 服务在场', degrade: '设置项无法持久化' },
+    { id: 'llmModelInfo', title: '模型能力枚举', plane: 'host-service', level: 'optional', detected: 'absent', detail: 'llm 服务不在场（模型枚举面不可用）', degrade: '模型信息端点返回空目录' },
+    { id: 'reasoningEffortChannel', title: '默认等级注入通道', plane: 'host-event', level: 'required', detected: 'unknown', detail: 'agent/request 事件监听器未观测到（不判定缺席）', degrade: '默认推理等级不注入' },
+  ],
+  summary: { present: 1, absent: 1, unknown: 1, total: 3 },
+}
+
+function statsWithMatrix() {
+  return {
+    since: Date.now(),
+    totalCalls: 0,
+    models: {},
+    recent: [],
+    blacklist: {},
+    contractHealth: { ok: true, missing: [], checkedAt: Date.now(), hostCapabilities: HOST_CAPABILITY_MATRIX },
+  }
+}
+
+test('(FEAT-010/B-1) 诊断页渲染宿主能力矩阵：宿主行 + client-remote 自报行 + 三态汇总；缺失行 rl-status-bad、未知行中性 — // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({ fetch: statsFetchOf(statsWithMatrix()) })
+  const ctx = newCatalogCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, '宿主能力矩阵'), '宿主上报矩阵时能力矩阵卡必须渲染')
+  assert.ok(findText(diagnosticsTree, '设置存储服务'), 'host-service 行必须渲染')
+  assert.equal(findText(diagnosticsTree, '设置项无法持久化'), false, '有 detail 时不渲染 degrade（详情优先）')
+  assert.ok(findText(diagnosticsTree, 'llm 服务不在场（模型枚举面不可用）'), 'absent 行 detail 必须透出')
+  assert.ok(findText(diagnosticsTree, '默认等级注入通道'), 'unknown 行必须渲染')
+  assert.ok(findText(diagnosticsTree, 'settings 远端命名空间'), 'clientRemoteSettings 行（客户端自报）必须渲染')
+  assert.ok(findText(diagnosticsTree, '命中新面 remote.models.catalog（0.3.0+）'), '0.3.0 形态 modelCatalog 行必须点名新面命中')
+  assert.ok(findText(diagnosticsTree, '客户端 remote 命名空间'), 'clientInject 行必须渲染')
+  assert.ok(findText(diagnosticsTree, '5/5 注入命名空间已解析'), 'clientInject 必须按解析计数自报')
+  // 宿主 3 行（present/absent/unknown）+ 客户端 3 行（全 present）→ 在场 4 / 缺失 1 / 未知 1
+  assert.ok(findText(diagnosticsTree, '在场 4 / 缺失 1 / 未知 1'), `三态汇总必须合并宿主与客户端行（实际树：${JSON.stringify(diagnosticsTree).slice(0, 600)}）`)
+
+  const absentRow = findElement(diagnosticsTree, (node) => node.$$ === 'tr' && typeof node.props?.className === 'string' && node.props.className.includes('rl-status-bad'))
+  assert.ok(absentRow, '缺失行必须挂 rl-status-bad（诊断页同级视觉告警）')
+  assert.ok(findText(absentRow, '模型能力枚举'), 'rl-status-bad 必须挂在缺失的「模型能力枚举」行上')
+  const unknownRow = findElement(diagnosticsTree, (node) => node.$$ === 'tr' && typeof node.props?.className === 'string' && node.props.className.includes('rl-capability-unknown'))
+  assert.ok(unknownRow, 'unknown 行必须挂中性样式（不冒充缺失红色）')
+  assert.ok(findText(unknownRow, '默认等级注入通道'), '中性样式必须挂在未知的「默认等级注入通道」行上')
+})
+
+test('(FEAT-010/B-2) 旧宿主未上报 hostCapabilities：显示「宿主未上报能力矩阵（旧宿主）」且客户端自报行仍渲染 — // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({ fetch: statsFetchOf({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
+  const ctx = newCatalogCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, '宿主未上报能力矩阵（旧宿主）'), '无宿主数据时必须显示明确提示，不得留空白卡')
+  assert.ok(findText(diagnosticsTree, '命中新面 remote.models.catalog（0.3.0+）'), '宿主矩阵缺席时客户端行仍须渲染（两种事实源独立）')
+  assert.ok(findText(diagnosticsTree, '在场 3 / 缺失 0 / 未知 0'), '仅客户端 3 行全在场时汇总必须如实为 3/0/0')
+})
+
+test('(FEAT-010/B-3) 0.2.x 形态：modelCatalog 行命中 remote.session.modelCatalog，标签为「在场（legacy 绑定）」且计入在场 — // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({ fetch: statsFetchOf({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
+  const ctx = newHostCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, '命中 legacy 面 remote.session.modelCatalog（≤0.2.x）'), 'legacy 命中必须点名 legacy 绑定')
+  assert.ok(findText(diagnosticsTree, '在场（legacy 绑定）'), 'legacy 命中必须标注在场（legacy 绑定）而非未知')
+  assert.ok(findText(diagnosticsTree, '在场 3 / 缺失 0 / 未知 0'), 'present(legacy) 必须按在场统计')
+})
+
+test('(FEAT-010/B-4) inject 名单未全解析：clientInject 行缺失、点名未解析命名空间，自身与其他行计数不受影响 — // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({ fetch: statsFetchOf({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
+  // 0.3.0 形态但 session 命名空间缺席：新面目录仍命中，runner 注入门控缺 remote.session。
+  const ctx = newCatalogCtx({ session: false })
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, '未解析：remote.session'), 'inject 缺项必须逐个点名（可操作）')
+  const injectRow = findElement(diagnosticsTree, (node) => node.$$ === 'tr' && typeof node.props?.className === 'string' && node.props.className.includes('rl-status-bad'))
+  assert.ok(injectRow, 'clientInject 缺失必须挂 rl-status-bad')
+  assert.ok(findText(injectRow, '客户端 remote 命名空间'), 'rl-status-bad 必须挂在 clientInject 行上')
+  assert.ok(findText(diagnosticsTree, '在场 2 / 缺失 1 / 未知 0'), '只有 clientInject 缺失：新面目录与 remote.settings 仍计入在场')
+})
+
+/**
+ * 客户端 3 行镜像的权威映射（复审 F2）：注册表 client-remote 4 条 → 展示层 3 行。
+ * 这是**测试侧的第二份声明**，与 lib/client.js CLIENT_CAPABILITY_TABLE 字面量做
+ * 双向 parity——注册表新增/删除/改名或客户端行漂移都会红（不是字节级拷贝）。
+ */
+const EXPECTED_CLIENT_MIRROR = Object.freeze({
+  settingsRead: Object.freeze({ rowId: 'clientRemoteSettings', title: 'settings 远端命名空间', level: 'required' }),
+  settingsWrite: Object.freeze({ rowId: 'clientRemoteSettings', title: 'settings 远端命名空间', level: 'required' }),
+  modelCatalog: Object.freeze({ rowId: 'modelCatalog', title: '模型目录', level: 'optional' }),
+  clientRemoteNamespace: Object.freeze({ rowId: 'clientInject', title: '客户端 remote 命名空间', level: 'required' }),
+})
+
+test('(FEAT-010/B-5) 注册表 client-remote ↔ 客户端 3 行镜像 parity：双向覆盖 + level/title 规则（新增/删除/改名必红）— // TDD-GUARD-FEAT-010', () => {
+  const factorySource = loadClientFactory().factory.toString()
+  const match = /const CLIENT_CAPABILITY_TABLE = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(factorySource)
+  assert.ok(match, 'client.js 工厂内必须保留 CLIENT_CAPABILITY_TABLE 数据字面量')
+  // Array.from（宿主 realm）——vm 数组的 map 会按 vm realm 的 species 造数组，
+  // deepEqual 会因原型不同而误报。
+  const table = Array.from(vm.runInNewContext('[' + match[1] + ']', {}))
+  const rows = table.map((entry) => ({ id: entry.id, title: entry.title, plane: entry.plane, level: entry.level }))
+
+  // ① 展示层恰 3 行，合成 id 固定（顺序即渲染顺序）。
+  assert.deepEqual(rows.map((row) => row.id), ['clientRemoteSettings', 'modelCatalog', 'clientInject'], '客户端镜像必须恰为 3 行（合成视图）')
+  assert.deepEqual(rows.map((row) => row.plane), ['client-remote', 'client-remote', 'client-remote'])
+  assert.deepEqual(rows.map((row) => row.level), ['required', 'optional', 'required'], '行级别必须等于所覆盖注册表能力的最严级别')
+  for (const row of rows) {
+    assert.equal(typeof row.title, 'string')
+    assert.ok(row.title.length > 0, `客户端行 ${row.id} 必须有展示标题`)
+  }
+  assert.equal(new Set(rows.map((row) => row.title)).size, rows.length, '客户端行标题不得重复（诊断页按标题定位行）')
+
+  // ② 注册表 client-remote 集合 === 测试侧映射键集（双向）：新增/删除/改名注册表能力必红。
+  const registryClientRemote = HOST_CAPABILITIES.filter((capability) => capability.plane === 'client-remote')
+  assert.deepEqual(
+    registryClientRemote.map((capability) => capability.id).sort(),
+    Object.keys(EXPECTED_CLIENT_MIRROR).sort(),
+    '注册表 client-remote 能力集必须与客户端镜像映射逐条对应（新增/删除/改名都必须同步本测试与 CLIENT_CAPABILITY_TABLE）',
+  )
+
+  // ③ 每条注册表能力 → 行存在，且 title/level 规则成立。
+  for (const capability of registryClientRemote) {
+    const expected = EXPECTED_CLIENT_MIRROR[capability.id]
+    assert.ok(expected !== undefined, `${capability.id} 缺少客户端镜像声明（新增能力必须补映射）`)
+    const row = rows.find((entry) => entry.id === expected.rowId)
+    assert.ok(row !== undefined, `${capability.id} 必须映射到客户端行 ${expected.rowId}`)
+    assert.equal(row.title, expected.title, `${capability.id} 的展示标题规则漂移（期望 ${expected.title}，实得 ${row.title}）`)
+    assert.equal(row.level, expected.level, `${capability.id} → ${expected.rowId} 的级别规则漂移`)
+    // 单源行标题必须与注册表标题一致；合成行（settingsRead+settingsWrite）标题必须
+    // 是独立标签，不能冒充其中任一单条能力。
+    const sources = Object.entries(EXPECTED_CLIENT_MIRROR).filter(([, mirror]) => mirror.rowId === row.id)
+    if (sources.length === 1) {
+      assert.equal(row.title, capability.title, `${capability.id} 单源行标题必须与注册表逐字一致`)
+    } else {
+      assert.notEqual(row.title, '设置读取')
+      assert.notEqual(row.title, '设置写入')
+    }
+  }
+
+  // ④ 反向覆盖：每个客户端行至少有一条注册表来源（僵尸行/客户端单方面改名都会红）。
+  for (const row of rows) {
+    assert.ok(
+      Object.values(EXPECTED_CLIENT_MIRROR).some((mirror) => mirror.rowId === row.id),
+      `客户端行 ${row.id} 无注册表来源——新增/改名注册表能力后必须同步映射与客户端表`,
+    )
+  }
+  // ⑤ level 规则：行级别 = 覆盖能力最严级别（required 优先），不是逐字抄第一源。
+  for (const row of rows) {
+    const covered = Object.entries(EXPECTED_CLIENT_MIRROR)
+      .filter(([, mirror]) => mirror.rowId === row.id)
+      .map(([id]) => registryClientRemote.find((capability) => capability.id === id))
+    const expectedLevel = covered.some((capability) => capability?.level === 'required') ? 'required' : 'optional'
+    assert.equal(row.level, expectedLevel, `行 ${row.id} 的级别必须是覆盖能力的最严级别`)
+  }
+})
+
+test('(FEAT-010/B-6) stats 未就绪（加载中）：显示「宿主能力矩阵加载中」而非旧宿主；客户端行仍渲染 — // TDD-GUARD-FEAT-010', async () => {
+  const pendingStatsFetch = async (url) => {
+    if (url === '/reasoning-level-models') {
+      return { ok: true, status: 200, json: async () => ({ version: 1, routes: [], models: [], params: [], modalities: [] }) }
+    }
+    return new Promise(() => {})
+  }
+  const factoryExports = loadClient({ fetch: pendingStatsFetch, freezeTimers: true })
+  const ctx = newCatalogCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, '宿主能力矩阵加载中'), 'stats 未就绪时必须是「加载中」而不是代际结论')
+  assert.equal(findText(diagnosticsTree, '宿主未上报能力矩阵（旧宿主）'), false, '加载中不得误报成旧宿主')
+  assert.equal(findText(diagnosticsTree, 'stats 不可用（错误）'), false, '加载中不得误报成错误')
+  assert.ok(findText(diagnosticsTree, '命中新面 remote.models.catalog（0.3.0+）'), '客户端自报行不依赖 stats，加载中仍须渲染')
+})
+
+test('(FEAT-010/B-7) stats 请求失败：显示「stats 不可用（错误）」而非旧宿主 — // TDD-GUARD-FEAT-010', async () => {
+  const failingStatsFetch = async (url) => {
+    if (url === '/reasoning-level-models') {
+      return { ok: true, status: 200, json: async () => ({ version: 1, routes: [], models: [], params: [], modalities: [] }) }
+    }
+    return { ok: false, status: 503, json: async () => ({}) }
+  }
+  const factoryExports = loadClient({ fetch: failingStatsFetch, freezeTimers: true })
+  const ctx = newCatalogCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, 'stats 不可用（错误）'), 'stats 失败必须显示错误态文案')
+  assert.equal(findText(diagnosticsTree, '宿主未上报能力矩阵（旧宿主）'), false, 'stats 失败不得误报成旧宿主（代际问题）')
+  assert.equal(findText(diagnosticsTree, '宿主能力矩阵加载中'), false, '已失败不得继续显示加载中')
+  // 客户端自报三行不依赖 stats：失败态下仍须渲染，且汇总按在场计。
+  assert.ok(findText(diagnosticsTree, 'settings 远端命名空间'), 'clientRemoteSettings 行仍须渲染')
+  assert.ok(findText(diagnosticsTree, '命中新面 remote.models.catalog（0.3.0+）'), 'modelCatalog 行仍须渲染')
+  assert.ok(findText(diagnosticsTree, '5/5 注入命名空间已解析'), 'clientInject 行仍须渲染')
+  assert.ok(findText(diagnosticsTree, '在场 3 / 缺失 0 / 未知 0'), '客户端三行全在场时汇总必须如实')
+})
+
+test('(FEAT-010/B-8) modelCatalog 两条绑定皆缺：行缺失并点名两条绑定（可操作）— // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({ fetch: statsFetchOf({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
+  const ctx = newHostCtx()
+  const baseGet = ctx.get.bind(ctx)
+  ctx.get = (name) => (name === 'remote.models' || name === 'remote.session' ? undefined : baseGet(name))
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  const row = findElement(diagnosticsTree, (node) => node.$$ === 'tr' && findText(node, '两条绑定均未挂载'))
+  assert.ok(row, '双绑定皆缺时必须给出「两条绑定均未挂载」的行')
+  assert.ok(row.props.className.includes('rl-status-bad'), 'modelCatalog 缺失必须挂 rl-status-bad')
+  assert.ok(findText(row, '模型目录'), '缺失行必须仍显示能力标题（可定位）')
+  assert.ok(findText(row, 'remote.models.catalog'), 'detail 必须点名新面绑定')
+  assert.ok(findText(row, 'remote.session.modelCatalog'), 'detail 必须点名 legacy 绑定')
+})
+
+test('(FEAT-010/B-9) 能力矩阵表头固定 5 列：能力/平面/级别/在场/说明 — // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({ fetch: statsFetchOf(statsWithMatrix()) })
+  const ctx = newCatalogCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+  const table = findElement(diagnosticsTree, (node) => node.$$ === 'table'
+    && typeof node.props?.className === 'string' && node.props.className.includes('rl-capability-table'))
+  assert.ok(table, '能力矩阵必须使用 rl-capability-table 表')
+  const thead = (table.children ?? []).find((child) => child?.$$ === 'thead')
+  assert.ok(thead, '能力矩阵必须有表头')
+  const headerTexts = []
+  const collectTh = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (node.$$ === 'th') headerTexts.push(textContent(node))
+    for (const child of node.children ?? []) collectTh(child)
+    collectTh(node.props?.children)
+  }
+  collectTh(thead)
+  assert.equal(headerTexts.length, 5, `表头必须恰 5 列（实得 ${JSON.stringify(headerTexts)}）`)
+  assert.deepEqual(headerTexts, ['能力', '平面', '级别', '在场', '说明'])
+})
+
+test('(FEAT-010/B-10) remote.settings 缺失：clientRemoteSettings 行 absent（红）+ detail 说明 — // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({
+    fetch: statsFetchOf({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }),
+  })
+  const ctx = newCatalogCtx()
+  const baseGet = ctx.get.bind(ctx)
+  // 页面必须在 remote.settings 可用时完成 describe（进入 loaded 态），随后让该面
+  // 「消失」再重渲染——才能驱动真实 clientCapabilityRows 走 remote.settings 缺失分支
+  // （直接全程缺席会让页面停在错误态，诊断面板不可达）。
+  const settingsFace = baseGet('remote.settings')
+  let hideSettings = false
+  const wrappedSettings = {
+    ...settingsFace,
+    describe: async () => {
+      hideSettings = true
+      return { ok: true, value: DESCRIBE_VALUE }
+    },
+  }
+  ctx.get = (name) => (name === 'remote.settings' ? (hideSettings ? undefined : wrappedSettings) : baseGet(name))
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  const row = findElement(diagnosticsTree, (node) => node.$$ === 'tr' && findText(node, 'settings 远端命名空间'))
+  assert.ok(row, 'clientRemoteSettings 行必须仍渲染（缺失也要可定位）')
+  assert.ok(row.props.className.includes('rl-status-bad'), 'remote.settings 缺失必须挂 rl-status-bad')
+  assert.ok(findText(row, 'remote.settings 命名空间未挂载'), 'detail 必须说明命名空间未挂载（可操作）')
+  // 同一 ctx 下 inject 名单部分未解析：按已批准的 B-4 语义是 absent（不是 unknown），
+  // 此处只断言 detail 如实点名，避免与「unknown 仅用于快照整体不可用」混淆。
+  assert.ok(findText(diagnosticsTree, '未解析：remote.settings'), 'clientInject 必须点名未解析的命名空间')
+})
+
+test('(FEAT-010/B-11) 注入快照不可用（inject 名单为空）→ clientInject 行按 unknown 渲染（中性，不冒充缺失）— // TDD-GUARD-FEAT-010', async () => {
+  const factoryExports = loadClient({
+    fetch: statsFetchOf({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }),
+  })
+  const ctx = newCatalogCtx()
+  const { tree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+  const components = []
+  collectComponents(tree, components)
+  const panel = components.find(([name]) => name === 'DiagnosticsPanel')
+  assert.ok(panel, 'DiagnosticsPanel must be reachable')
+  // clientCapabilityRows 在 inject 名单为空（快照整体不可用）时产出 unknown 行；
+  // 真实页面的 clientInject 名单是静态契约，不会为空，故这里以该分支产出的行形状
+  // 直接驱动诊断面板，断言「未知 ≠ 缺失」的渲染契约。
+  const unknownInjectRow = {
+    id: 'clientInject',
+    title: '客户端 remote 命名空间',
+    plane: 'client-remote',
+    level: 'required',
+    detected: 'unknown',
+    detail: '注入快照不可用（未观测到命名空间解析状态）',
+    degrade: '客户端插件被宿主门控跳过（inject 命名空间不满足）：页面没有本插件入口，无任何 UI 可降级',
+  }
+  const panelTree = panel[1]({ ...panel[2], clientRows: [unknownInjectRow] })
+  const row = findElement(panelTree, (node) => node.$$ === 'tr' && findText(node, '客户端 remote 命名空间'))
+  assert.ok(row, 'unknown 行必须渲染')
+  assert.ok(row.props.className.includes('rl-capability-unknown'), 'unknown 行必须挂中性样式 rl-capability-unknown')
+  assert.equal(row.props.className.includes('rl-status-bad'), false, 'unknown 不得冒充缺失红色')
+  assert.ok(findText(row, '未知'), '未知列必须显示「未知」标签')
+  assert.ok(findText(row, '注入快照不可用（未观测到命名空间解析状态）'), 'detail 必须解释为何未知')
+  assert.ok(findText(panelTree, '在场 0 / 缺失 0 / 未知 1'), 'summary 必须把该行计为未知而非缺失')
+})
+
+test('(FEAT-010/B-12) stats 成功但 hostCapabilities.rows 为空（投影降级）：显示「宿主能力矩阵为空（投影降级）」而非旧宿主 — // TDD-GUARD-FEAT-010', async () => {
+  const emptyMatrixStats = {
+    since: Date.now(),
+    totalCalls: 0,
+    models: {},
+    recent: [],
+    blacklist: {},
+    contractHealth: {
+      ok: true,
+      missing: [],
+      hostCapabilities: { rows: [], summary: { present: 0, absent: 0, unknown: 0, total: 0 } },
+    },
+  }
+  const factoryExports = loadClient({ fetch: statsFetchOf(emptyMatrixStats) })
+  const ctx = newCatalogCtx()
+  const { diagnosticsTree } = await diagnosticsTreeAfterLoad(factoryExports, ctx)
+
+  assert.ok(findText(diagnosticsTree, '宿主能力矩阵为空（投影降级）'), '字段存在但 rows 为空 = 投影降级，必须有独立文案')
+  assert.equal(findText(diagnosticsTree, '宿主未上报能力矩阵（旧宿主）'), false, '空矩阵不得误报成旧宿主（字段存在）')
+  assert.equal(findText(diagnosticsTree, '宿主能力矩阵加载中'), false, 'stats 已成功，不得显示加载中')
+  assert.equal(findText(diagnosticsTree, 'stats 不可用（错误）'), false, 'stats 已成功，不得显示错误')
+  assert.ok(findText(diagnosticsTree, '命中新面 remote.models.catalog（0.3.0+）'), '客户端 3 行仍须渲染并计数')
+  assert.ok(findText(diagnosticsTree, '在场 3 / 缺失 0 / 未知 0'), '空宿主矩阵不影响客户端行汇总')
 })

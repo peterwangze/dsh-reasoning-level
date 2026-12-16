@@ -230,7 +230,36 @@ npm run host:doctor                      # 缺省自动解析活树（桌面 app
 npm run host:doctor -- --tree <宿主树>   # 显式指定（profiles 目录或其 node_modules；DSH_ASAR 可显式指定桌面归档）
 ```
 
-输出 13 条触点的 PASS / FAIL / DRIFT / SKIP 表 + 宿主版本清单 + 漂移定位建议；退出码 `0` 无 FAIL / `1` 有 FAIL / `2` 树不可解析/活树源解析中止。与 CI 判别测试共用同一探针模块（判据零分叉），探针只读零网络（唯一写入面 = asar 提取缓存 `tmp/doctor-asar-cache/`）。DRIFT 处置 SOP 见 [VERIFICATION.md](./VERIFICATION.md) 第 2.5 节。
+输出 13 条触点的 PASS / FAIL / DRIFT / SKIP 表 + 宿主版本清单 + 漂移定位建议；退出码 `0` 无 FAIL（默认模式 fail-open）/ `1` 有 FAIL / `2` 树不可解析或活树源解析中止；`--strict` 下能力矩阵不可诊断（如宿主版本带 build 元数据不可解析）额外升 `2`（见下方能力矩阵段）。与 CI 判别测试共用同一探针模块（判据零分叉），探针只读零网络（唯一写入面 = asar 提取缓存 `tmp/doctor-asar-cache/`）。DRIFT 处置 SOP 见 [VERIFICATION.md](./VERIFICATION.md) 第 2.5 节。
+
+### 宿主能力矩阵与两代绑定（v0.12.0，FEAT-010）
+
+同一份兼容知识有两种读法，**窗口层与在场层不可混读**：
+
+- **窗口层**：`npm run host:doctor` 按宿主版本判定「该代次应不应当有」（`lib/host-capabilities.js` 的 `resolveCapabilities/capabilityMatrix`）——升级后看哪里漂移；
+- **在场层**：设置 → 诊断 → 「宿主能力矩阵」按运行时观测判定「此刻到底挂没挂」——这台机器为什么降级。
+
+| 平面 | 能力（注册表 id） | ≤0.2.x 绑定 | 0.3.0+ 绑定 |
+| --- | --- | --- | --- |
+| client-remote | `modelCatalog` / `clientRemoteNamespace` / `settingsRead` / `settingsWrite` | `remote.session.modelCatalog`；`remote.settings.describe/update/replace/mutate` | `remote.models.catalog`（新面优先，legacy 仅在方法缺席时回退）；settings 面不变 |
+| host-service | `settingsStorage` / `llmModelInfo` / `webEndpoint` | settings 服务；`llm.listProviders/listModels/resolveModelInfo`；`webServer.register({kind:"exact"})` | 同左 |
+| host-event | `reasoningEffortChannel` / `agentNativeSelection` | `agent/request` payload `reasoningEffort`；`agent/status` + `AgentModel.select/current`（0.2.2+） | 同左（形状漂移以探针 #6/#12 实测为准） |
+| loader-seam | `peerResolution` / `clientBundleForm` | `installAnchor` 双作用域 → 裸包名 `internal.import`；`__ModuleLoader__.load` 工厂 CJS（唯一 `require=react`） | 同左 |
+
+诊断页把宿主的其余 7 条（host-service/host-event/loader-seam）与页面自报的 client-remote **3 行**合并展示：`clientRemoteSettings`（settingsRead/settingsWrite 的共同前置）、`modelCatalog`、`clientInject`（clientRemoteNamespace）。在场列三态：`在场` / `缺失`（**所有缺失行**红色 `rl-status-bad`，仅 required 的说明加「缺失：」前缀）/ `未知`（注入快照不可用或字段未观测，**不等于**缺失）；`present(legacy)` 显示「在场（legacy 绑定）」并计入在场。宿主无矩阵时按 stats 生命周期区分文案：加载中 →「宿主能力矩阵加载中」；`stats` 请求失败 →「stats 不可用（错误）」；stats 成功、字段存在但 `rows` 为空（投影 fail-soft 降级）→「宿主能力矩阵为空（投影降级）」；stats 成功且确无字段（旧宿主）→「宿主未上报能力矩阵（旧宿主）」，页面仍渲染客户端自报三行。
+
+> 在场层是**服务/监听器/接缝级**观测（`AgentModel.current/select` 只有实测出现才计入 present），不是方法级契约断言；方法面形状漂移仍由 doctor 探针 #6/#12 判定。
+
+**doctor 用法与退出码**：
+
+```sh
+npm run host:doctor                    # 活树自动解析（桌面 asar 缓存 > profiles 旧缺省 + STALE 警示）
+npm run host:doctor -- --tree <树>     # 显式宿主树；DSH_ASAR=<app.asar> 显式指定桌面归档
+npm run host:doctor -- --json          # 单行 JSON（schema host-doctor/2，含 capabilities 矩阵）
+npm run host:doctor -- --strict        # DRIFT>0 或 required 能力窗口外也按失败退出
+```
+
+退出码：`0` 无 FAIL——默认模式对 DRIFT 与能力矩阵不可诊断均 **fail-open 0**（不阻断既有 CI，只醒目输出）；`--strict` 下 DRIFT>0 或 required 能力窗口外升 `1`、能力矩阵不可诊断（如宿主版本带 build 元数据不可解析）升 `2`；`1` 有 FAIL；`2` 树不可解析、活树源解析中止或能力矩阵不可诊断（`--strict`）。本机实测：0.3.0-rc.2 活树 P11/F0/D2（探针 #6/#12 DRIFT，形状待台账复核）；0.2.1-rc.2 锁版基线 P12/F0/D0/S1。矩阵回归步骤见 [VERIFICATION.md](./VERIFICATION.md) 第 2.6 节。
 
 ## License
 

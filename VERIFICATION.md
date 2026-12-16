@@ -170,6 +170,47 @@ $env:DSH_ASAR = "D:/app/dsh/resources/app.asar"; npm run host:doctor
    过时 → 更新探针锚串与 `HOST_PROVENANCE` 出处行；
 3. **一个 commit** 承载本次复核结论，判别测试红→绿闭环。
 
+## 2.6 兼容性回归：能力矩阵与诊断面板（FEAT-010 切片 B，v0.12.0）
+
+```powershell
+# 1) 全量回归（纯投影 + 运行时 stats 两分支 + 客户端自报行 + 既有端点/渲染契约；基线 373 → 400 条）
+node --check lib/index.js; node --check lib/client.js; node --check lib/host-capabilities.js
+node --test test/*.test.mjs
+node scripts/client-smoke.mjs
+
+# 2) 两代宿主 doctor（窗口层）：0.3.0 活树 P11/F0/D2；0.2.1 锁版基线 P12/F0/D0/S1
+$env:DSH_ASAR = "D:/app/dsh/resources/app.asar"; npm run host:doctor
+npm run host:doctor -- --tree node_modules
+
+# 3) 在场层断言（机器看护，无需人工截图；runtime 文件看护 stats 两分支与 feed 形状）
+node --test test/host-capability-projection.test.mjs test/host-capability-runtime.test.mjs test/client-host-face-compat.test.mjs
+```
+
+- **两代绑定矩阵**：0.3.0+ 模型目录命中 `remote.models.catalog`（新面优先）；≤0.2.x 回退
+  `remote.session.modelCatalog`（诊断页标签「在场（legacy 绑定）」，计入在场）。
+  `hostCapabilities` **只随 `stats.contractHealth` 增量出网**（既有键原样保留）；
+  models feed 的 `contractHealth` 形状仍被既有端点契约锁定为 `{ok,missing}`，诊断页按
+  「feed 缺字段 → 回落 stats」消费——**models feed 形状不变，stats 侧仅增量字段**
+  （`test/host-capability-runtime.test.mjs` 对三种宿主形态逐条断言）。
+- **矩阵断言**：设置 → 诊断 → 「宿主能力矩阵」五列（能力/平面/级别/在场/说明）；
+  宿主 7 行 + 客户端 3 行；三态汇总 `在场 x / 缺失 y / 未知 z`；缺失行 `rl-status-bad`、
+  未知行中性（`.rl-capability-unknown`）；宿主无矩阵时按 stats 生命周期区分：加载中 →
+  「宿主能力矩阵加载中」、请求失败 →「stats 不可用（错误）」、stats 成功且字段存在但
+  `rows` 为空（投影降级）→「宿主能力矩阵为空（投影降级）」、stats 成功且无字段（旧宿主）
+  →「宿主未上报能力矩阵（旧宿主）」；客户端三行在四种形态下均仍渲染（B-6/B-7 直接断言，
+  B-2/B-12 断言行与汇总）。remote.settings 缺失时 `clientRemoteSettings` 行 absent（B-10）；
+  注入快照整体不可用时 `clientInject` 按 unknown 渲染、不冒充缺失（B-11）
+  （`test/client-host-face-compat.test.mjs` FEAT-010/B-1..B-12）。
+- **变异看护（临时改动必须红，验证后立即还原）**：
+  1. `projectHostCapabilities` 把「字段缺席」当 absent → projection-5 红；
+  2. 删除任一 `CAPABILITY_PRESENCE` 映射 → projection-6（全在场完整性）红；
+  3. 删除 deferInject 分支的 `hostCapabilities` → runtime-2 红（两分支自动看护）；
+  4. 注册表新增 dummy client-remote 能力 → B-5 parity 红（镜像映射双向覆盖）；
+  5. 把「rows 为空」分支改回旧宿主文案 → B-12 红（空矩阵 ≠ 旧宿主）。
+- **fail-soft**：投影/快照任何异常只降级诊断卡（空矩阵），不得影响 boot 与数据面；异常时
+  `hostCapabilities` 仍以空矩阵出现在 stats（不做响应形状的其它变更）；`presence` 未观测
+  字段一律 unknown，不臆造成缺席。
+
 ## 3. 验证流程（三层防线）
 
 ### 层 0：静态门禁（每次提交，CI 自动）
