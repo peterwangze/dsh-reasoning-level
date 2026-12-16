@@ -325,7 +325,70 @@ function probeWebServerRegister(source) {
 
 // ── 条目 4（C4）：api-remotes RPC 集 + 元数表（B 级 vm 真实工件判别）─────────
 // 描述符 id 的 controller 前缀（真实 bundle 观测，HOST_PROVENANCE C4）。
-const CONTROLLER_OF = { settings: '@deepseek-ai/dsh-api-settings-controller', session: '@deepseek-ai/dsh-api-session-controller' }
+// MAINT-049（0.3.0-rc.2 实证）：models 域并入 settings-controller 包——asar
+// `dsh/node_modules/@deepseek-ai/dsh-api-settings-controller/lib/typert.remote-client.js`
+// 以 `package:"@deepseek-ai/dsh-api-settings-controller"` 注册全部 service，
+// api-remotes 描述符 `"models/catalog":{service:"modelController",invocation:{kind:"direct"},parameters:[]}`
+// → 描述符 id = `@deepseek-ai/dsh-api-settings-controller#models/catalog`。
+const CONTROLLER_OF = {
+  settings: '@deepseek-ai/dsh-api-settings-controller',
+  session: '@deepseek-ai/dsh-api-session-controller',
+  models: '@deepseek-ai/dsh-api-settings-controller',
+}
+
+// ── 代次窗口判据（MAINT-049）──────────────────────────────────────────────
+// HOST_REMOTE_CONTRACT.methods 的 since/until 是半开区间 [since, until)：
+// since 缺省 = 基线代次即存在；until 缺省 = 至今存在；until 命中 = 该代次已移除。
+// 比较器只服务宿主实际版本形态 `x.y.z(-rc.n)`（语义三元组 + 可选预发布逐段比较）。
+function parseVersion(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(value))
+  if (match === null) return null
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] !== undefined ? match[4].split('.') : [] }
+}
+
+export function compareVersions(a, b) {
+  const pa = parseVersion(a)
+  const pb = parseVersion(b)
+  if (pa === null || pb === null) return String(a) === String(b) ? 0 : (String(a) < String(b) ? -1 : 1)
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] < pb.core[i] ? -1 : 1
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0
+  if (pa.pre.length === 0) return 1   // 正式版 > 预发布
+  if (pb.pre.length === 0) return -1
+  const len = Math.max(pa.pre.length, pb.pre.length)
+  for (let i = 0; i < len; i += 1) {
+    const x = pa.pre[i]
+    const y = pb.pre[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const nx = /^\d+$/.test(x)
+    const ny = /^\d+$/.test(y)
+    if (nx && ny) {
+      if (Number(x) !== Number(y)) return Number(x) < Number(y) ? -1 : 1
+    } else if (x !== y) return x < y ? -1 : 1
+  }
+  return 0
+}
+
+/**
+ * 方法在给定宿主版本是否应在场：true/false；版本未知（undefined/空）= null。
+ * 只描述代次窗口语义：checkArityTable 对未知版本 fail-closed throw（F6），
+ * catalogBindingFor 对未知版本返回 null。
+ */
+export function methodInWindow(spec, version) {
+  if (typeof version !== 'string' || version === '') return null
+  if (typeof spec.since === 'string' && compareVersions(spec.since, version) > 0) return false
+  if (typeof spec.until === 'string' && compareVersions(version, spec.until) >= 0) return false
+  return true
+}
+
+/** 该代次应使用的模型目录绑定（0.3.0+ → models.catalog；≤0.2.x → session.modelCatalog）。 */
+export function catalogBindingFor(version) {
+  if (methodInWindow(HOST_REMOTE_CONTRACT.methods['models.catalog'], version) === true) return 'models.catalog'
+  if (methodInWindow(HOST_REMOTE_CONTRACT.methods['session.modelCatalog'], version) === true) return 'session.modelCatalog'
+  return null
+}
 // MAINT-035（判据反转——与解耦哲学一致）：**我们消费的方法集 ⊆ 宿主方法集**
 //（逐方法元数断言，HOST_REMOTE_CONTRACT.methods 为消费清单）；宿主额外方法
 //（openSettingsDocument/open 等）INFO 报告进证据，不算 FAIL——消除「宿主侧
@@ -374,14 +437,26 @@ export function descriptorOf(contributions, id) {
  * 元数表判据（判据唯一实现点——测试与 doctor 共用）：真实描述符参数表 ===
  * HOST_REMOTE_CONTRACT.methods（参数名逐位 + arity + 第三参 acceptsUndefined +
  * cancellation===undefined——四要素双源实证 0.1.2-rc.1/0.1.5-rc.2 一致）。
+ * MAINT-049 代次化：options.version **必填**（形如 x.y.z(-rc.n)；缺省或不可
+ * 解析即 throw）——版本未知时「缺席不 FAIL」是 fail-open，复审变异测试证明
+ * 该默认分支无判别性，故取消降级语义。窗口内缺席 = FAIL；代次外缺席 = 跳过行。
  * 返回 {ok, rows}；rows 人机共读。
  */
-export function checkArityTable(contributions) {
+export function checkArityTable(contributions, options = {}) {
+  const version = options.version
+  if (typeof version !== 'string' || version === '' || parseVersion(version) === null) {
+    throw new Error(`checkArityTable: options.version 必填且须形如 x.y.z(-rc.n)（实得 ${JSON.stringify(version)}）——代次窗口判据 [since, until) 不接受未知版本；未知版本的「缺席不 FAIL」会让看护 fail-open（MAINT-049 R2 复审 F6）`)
+  }
   const rows = []
   for (const [key, spec] of Object.entries(HOST_REMOTE_CONTRACT.methods)) {
     const id = descriptorIdOf(key)
     const descriptor = descriptorOf(contributions, id)
     if (descriptor === null) {
+      const required = methodInWindow(spec, version)
+      if (required === false) {
+        rows.push(`${key} ~代次外跳过（since=${spec.since ?? '基线'} until=${spec.until ?? '—'}；目标 ${version}）`)
+        continue
+      }
       rows.push(`${key} ✗描述符缺席（${id}）`)
       return { ok: false, rows }
     }
@@ -412,11 +487,9 @@ async function probeApiRemotesRpc(source) {
   const { contributions, disposer } = loaded
   try {
     const settingsIds = new Set()
-    let modelCatalog = null
     for (const c of contributions) {
       for (const d of c.descriptors ?? []) {
         if (d.id?.startsWith(`${CONTROLLER_OF.settings}#settings/`)) settingsIds.add(d.id.slice(`${CONTROLLER_OF.settings}#settings/`.length))
-        if (d.id === descriptorIdOf('session.modelCatalog')) modelCatalog = d
       }
     }
     // 子集判据（MAINT-035 反转）：我们消费的 settings 域方法必须在场——缺任一
@@ -428,10 +501,17 @@ async function probeApiRemotesRpc(source) {
     if (missingConsumed.length > 0) {
       return rawFail(`dsh-api-remotes@${pkg.version} settings 域缺本插件消费的方法 {${missingConsumed.join(', ')}}（实得 {${[...settingsIds].sort().join(', ')}}；contributions=${contributions.length}）`, 'C4 消费面断裂——查 HOST_REMOTE_CONTRACT.methods 与 client.js 镜像段（同一变更单元），复核适配层消费面')
     }
-    if (modelCatalog === null) {
-      return rawFail(`dsh-api-remotes@${pkg.version} session.modelCatalog 描述符缺席（contributions=${contributions.length}）`, 'C4 modelCatalog 缺席 = 模型级默认卡数据面断——查 HOST_PROVENANCE C4')
+    const presentBindings = ['models.catalog', 'session.modelCatalog']
+      .filter((key) => descriptorOf(contributions, descriptorIdOf(key)) !== null)
+    if (presentBindings.length === 0) {
+      return rawFail(`dsh-api-remotes@${pkg.version} 模型目录双绑定缺席：models.catalog 与 session.modelCatalog 描述符均不在场（contributions=${contributions.length}）`, 'C4/C8 模型目录断点——0.3.0+ 必须提供 models/catalog（dsh-api-settings-controller），≤0.2.x 必须提供 session/modelCatalog；查 HOST_PROVENANCE C8 与客户端 hostApiFace 回退链')
     }
-    const arity = checkArityTable(contributions)
+    const expectedBinding = catalogBindingFor(pkg.version)
+    // 判据分工（MAINT-049 裁决 #3/#4）：双绑定任一在场即通过本行（过渡期宿主可
+    // 并存）；「该代次期望的绑定缺席」由 checkArityTable 的代次窗口判 FAIL
+    //（0.3.0 缺 models.catalog / 0.2.x 缺 session.modelCatalog），不在此重复。
+    const hitBinding = expectedBinding !== null && presentBindings.includes(expectedBinding) ? expectedBinding : presentBindings[0]
+    const arity = checkArityTable(contributions, { version: pkg.version })
     if (!arity.ok) {
       return rawFail(`dsh-api-remotes@${pkg.version} 元数表失配：${arity.rows.join(' ; ')}（contributions=${contributions.length}）`, 'MAINT-025 同型：宿主网关在 RPC 前严格元数守卫——元数断裂 = 「保存失败」确定性 throw。复核 HOST_REMOTE_CONTRACT.methods 与 client.js 镜像段（同一变更单元）')
     }
@@ -442,7 +522,8 @@ async function probeApiRemotesRpc(source) {
       return rawFail(`contributions=${contributions.length} < 12（RCA §3 Half A 实测基线地板）`, 'apply() 挂载面大面积丢失——查 bundle 形态（HOST_PROVENANCE C1）')
     }
     const hostExtra = [...settingsIds].filter((m) => !consumed.includes(m)).sort()
-    return RESULT_PASS(`dsh-api-remotes@${pkg.version} contributions=${contributions.length}；消费方法集 ⊆ settings 域 {${consumed.join(',')}}（逐方法元数 ✓）；宿主额外方法（INFO 不判 FAIL）：{${hostExtra.join(', ') || '（无）'}}；modelCatalog ✓`)
+    const skipped = arity.rows.filter((row) => row.includes('~代次外')).length
+    return RESULT_PASS(`dsh-api-remotes@${pkg.version} contributions=${contributions.length}；消费方法集 ⊆ settings 域 {${consumed.join(',')}}（逐方法元数 ✓）；宿主额外方法（INFO 不判 FAIL）：{${hostExtra.join(', ') || '（无）'}}；模型目录绑定命中 ${hitBinding}（代次 ${expectedBinding ?? '未知'}${presentBindings.length > 1 ? '；双绑定并存=过渡期' : ''}${expectedBinding !== null && hitBinding !== expectedBinding ? `；⚠ 代次期望 ${expectedBinding} 缺席，元数表将判 FAIL` : ''}）✓；代次外方法 ${skipped} 条跳过`)
   } finally {
     await disposer()
   }
@@ -804,7 +885,7 @@ export const PROBES = [
   { id: 1, touchpoint: 'S2/S3 dsh-settings 导出面（0.2.0 SettingsForms）+ settingsNamespace 接缝（本地回退=常态）', level: 'B+T', requiresHostTree: true, run: probeSettingsFace },
   { id: 2, touchpoint: 'S6 事件名 ×5（settings/document-updated · agent/request · agent/request-error · agent/status · llm/stream）', level: 'T', requiresHostTree: true, run: probeEventNames },
   { id: 3, touchpoint: 'S10 webServer.register({kind:"exact",path,handler})', level: 'T', requiresHostTree: true, run: probeWebServerRegister },
-  { id: 4, touchpoint: 'C4 api-remotes 消费方法集 ⊆ 宿主方法集 + 元数表 === HOST_REMOTE_CONTRACT.methods', level: 'B', requiresHostTree: true, run: probeApiRemotesRpc },
+  { id: 4, touchpoint: 'C4/C8 api-remotes 消费方法集 ⊆ 宿主方法集 + 元数表 === HOST_REMOTE_CONTRACT.methods（含代次窗口 since/until 与模型目录双绑定）', level: 'B', requiresHostTree: true, run: probeApiRemotesRpc },
   { id: 5, touchpoint: 'S9 dsh-llm resolveCallWithInfo effort 校验结构', level: 'T', requiresHostTree: true, run: probeLlmEffortValidation },
   { id: 6, touchpoint: 'S8 agent/request effort 通道语义（payload 字段 + 守卫/注入点双代判别）', level: 'T', requiresHostTree: true, run: probeAgentRequestEffortField },
   { id: 7, touchpoint: 'S1 schemastery 默认导出 + 使用面', level: 'B', requiresHostTree: true, run: probeSchemastery },

@@ -44,7 +44,7 @@ import vm from 'node:vm'
 import {
   baselineSource, liveSourceFromEnv, requirePackage, resolvePackage, runEntry, runBattery,
   loadApiRemotesContributions, descriptorOf, descriptorIdOf, checkArityTable,
-  mirrorMatches, PROBES, doctorExit, baselinePinnedVersion,
+  mirrorMatches, PROBES, doctorExit, baselinePinnedVersion, catalogBindingFor,
 } from './host-probes.mjs'
 import { HOST_LOADER_SEAM } from '../lib/host-compat.js'
 
@@ -127,7 +127,12 @@ test('(FEAT-002/§4.1) 工件源②活树行为：缺席 → 逐条显式 SKIP �
 // 方法，元数表在探针 #4 判别）——但客户端适配层只转发 describe/update/mutate/
 // modelCatalog 四方法，Half B 驱动域 = 消费子集 ADAPTER_METHODS。
 const ALL_METHOD_KEYS = Object.keys((await import('../lib/host-compat.js')).HOST_REMOTE_CONTRACT.methods)
-const ADAPTER_METHODS = ALL_METHOD_KEYS.filter((key) => key !== 'settings.replace')
+// 模型目录绑定按宿主代次驱动（MAINT-049）：0.3.0+ → models.catalog；
+// ≤0.2.x → session.modelCatalog。同一用例内两条都驱动等于离开真实宿主形态
+//（旧宿主没有 models 命名空间，新宿主没有 modelCatalog 方法），故在 settings
+// 清单之外单独追加当前代次的那一条。
+const ADAPTER_SETTING_METHODS = ALL_METHOD_KEYS.filter((key) => key !== 'settings.replace'
+  && key !== 'models.catalog' && key !== 'session.modelCatalog')
 
 // Half B：加载真实插件 client.js，记录型 fake remote 捕获实传元数
 // （vm dual-face 加载器与 test/client-host-face-compat.test.mjs 同构）。
@@ -155,6 +160,8 @@ const react = {
 
 // 记录型 fake remote：rest 参数捕获实传 argument 个数与值（普通具名参数桩
 // 无法暴露元数违约——MAINT-025 假绿机理，RCA 5-Why 第 3 层）。
+// MAINT-049：两条模型目录绑定都返回直面信封 {ok,value}（0.3.0-rc.2 实证），
+// 调用方按代次只挂载其中一条——回退链的「错误代次不越界」由桩的缺席保证。
 function recordingRemoteFaces(calls) {
   return {
     remoteSettings: {
@@ -165,10 +172,13 @@ function recordingRemoteFaces(calls) {
     remoteSession: {
       modelCatalog: async (...args) => { calls.push(['session.modelCatalog', args.length]); return { ok: true, value: CATALOG_VALUE } },
     },
+    remoteModels: {
+      catalog: async (...args) => { calls.push(['models.catalog', args.length]); return { ok: true, value: CATALOG_VALUE } },
+    },
   }
 }
 
-function loadPluginAdapter(calls) {
+function loadPluginAdapter(calls, catalogBinding) {
   let loaded = null
   const sandbox = {
     window: {
@@ -191,7 +201,9 @@ function loadPluginAdapter(calls) {
   const registered = []
   client.apply({
     get: (name) => (name === 'remote.settings' ? faces.remoteSettings
-      : name === 'remote.session' ? faces.remoteSession
+      // 按代次只暴露对应命名空间（模拟真实宿主插件面）。
+      : name === 'remote.session' && catalogBinding === 'session.modelCatalog' ? faces.remoteSession
+      : name === 'remote.models' && catalogBinding === 'models.catalog' ? faces.remoteModels
       : name === 'locale' ? { getSnapshot: () => ({ active: 'zh' }) } : undefined),
     slots: {
       inject: (_slot, provider) => provider(),
@@ -220,12 +232,17 @@ if (live !== null) discriminatingSources.push(live)
 for (const source of discriminatingSources) {
   test(`(MAINT-025) 判别核心〔${source.label}〕：适配层实传元数 === 真实描述符元数（describe/update/mutate/modelCatalog 逐方法 + 实传形状）— // TDD-GUARD-MAINT-025`, async () => {
     const pkg = requirePackage(source, 'dsh-api-remotes')
+    // MAINT-049：该代次的模型目录绑定（0.3.0+ → models.catalog；≤0.2.x →
+    // session.modelCatalog），与探针 #4 同一判据实现点。
+    const catalogBinding = catalogBindingFor(pkg.version)
+    assert.ok(catalogBinding, `dsh-api-remotes@${pkg.version} 必须落在某代模型目录绑定窗口内`)
+    const otherBinding = catalogBinding === 'models.catalog' ? 'session.modelCatalog' : 'models.catalog'
     const { contributions, disposer } = await loadApiRemotesContributions(pkg.dir)
     try {
       const calls = []
-      await driveAdapter(loadPluginAdapter(calls))
+      await driveAdapter(loadPluginAdapter(calls, catalogBinding))
 
-      const rows = ADAPTER_METHODS.map((key) => {
+      const rows = [...ADAPTER_SETTING_METHODS, catalogBinding].map((key) => {
         const id = descriptorIdOf(key)
         const descriptor = descriptorOf(contributions, id)
         assert.ok(descriptor, `真实 bundle 必须含 ${id} 描述符`)
@@ -253,7 +270,7 @@ for (const source of discriminatingSources) {
       const describe = byKey.get('settings.describe')
       const update = byKey.get('settings.update')
       const mutate = byKey.get('settings.mutate')
-      const modelCatalog = byKey.get('session.modelCatalog')
+      const modelCatalog = byKey.get(catalogBinding)
       assert.equal(typeof update.forwardedArgs[0], 'string', 'update 第一参 ns 必须是 string（描述符 mutate:ns=string，api-remotes:4758 同族）')
       assert.equal(update.forwardedArgs[0], 'llm-reasoning', 'update ns 必须是 llm-reasoning')
       assert.ok(update.forwardedArgs[1] && typeof update.forwardedArgs[1] === 'object' && !Array.isArray(update.forwardedArgs[1]), 'update 第二参 patch 必须是普通对象')
@@ -273,6 +290,10 @@ for (const source of discriminatingSources) {
       }
       assert.equal(describe.forwardedCount, 0, 'describe 读路径零参（渲染正常的机理——元数恰配）')
       assert.equal(modelCatalog.forwardedCount, 0, 'modelCatalog 读路径零参')
+      // MAINT-049：只允许调用该代次在场的那条绑定——越界调用 = 旧宿主上白屏 /
+      // 新宿主上静默走已移除方法。
+      assert.equal(calls.some((entry) => entry[0] === otherBinding), false,
+        `${pkg.version} 不应调用 ${otherBinding}（该代次绑定 = ${catalogBinding}）`)
     } finally {
       await disposer()
     }
@@ -327,6 +348,71 @@ test('(MAINT-025) 负/正对照：逐字 gateway 元数守卫拒绝 2 参写调�
     gatewayArityGuard(mutate, ['llm-reasoning', [{ op: 'unset', path: ['models', 'demo/m1'] }], undefined])
     gatewayArityGuard(describe, [])
     gatewayArityGuard(modelCatalog, [])
+  } finally {
+    await disposer()
+  }
+})
+
+// ── MAINT-049 代次化元数表：看护不因「新增一代绑定」而弱化 ────────────────
+// 0.2.1 基线：models.catalog 在窗口外（since 0.3.0-rc.2）→ 缺席不 FAIL；
+// 0.3.0 形态：models.catalog 在窗口内 → 缺席必须 FAIL、元数不符必须 FAIL（负
+// 对照证明看护仍然咬人）。用真实基线工件证明「窗口外跳过」不是伪造树假象。
+test('(MAINT-049) 代次化元数表：0.2.1 基线跳过 models.catalog；0.3.0 形态缺席/元数不符必须 RED（负对照）— // TDD-GUARD-MAINT-049', async () => {
+  const pkg = requirePackage(baseline, 'dsh-api-remotes')
+  const { contributions, disposer } = await loadApiRemotesContributions(pkg.dir)
+  try {
+    const table = checkArityTable(contributions, { version: pkg.version })
+    assert.equal(table.ok, true, `0.2.1 基线元数表必须通过（代次外方法跳过）：\n${table.rows.join('\n')}`)
+    assert.ok(
+      table.rows.some((row) => row.includes('models.catalog') && row.includes('~代次外')),
+      '0.2.1 基线必须把 models.catalog 标为代次外跳过（而非静默忽略或 FAIL）',
+    )
+  } finally {
+    await disposer()
+  }
+
+  const forged = (key, params = []) => ({
+    id: descriptorIdOf(key),
+    // 第三参 expectedRevision 在真实描述符里接受 undefined（spec.thirdParamAcceptsUndefined）；
+    // 伪造描述符必须保真该元数据，否则 setting 写方法会在元数表判据里误红。
+    parameters: params.map((name, index) => ({ name, acceptsUndefined: name === 'expectedRevision' && index === params.length - 1 })),
+    cancellation: undefined,
+  })
+  const settingsDescriptors = [
+    forged('settings.describe'),
+    forged('settings.update', ['ns', 'patch', 'expectedRevision']),
+    forged('settings.replace', ['ns', 'section', 'expectedRevision']),
+    forged('settings.mutate', ['ns', 'ops', 'expectedRevision']),
+  ]
+  // 正例：0.3.0 形态（models.catalog 在场且 0 参）→ 通过。
+  const v030 = [{ descriptors: [...settingsDescriptors, forged('models.catalog')] }]
+  assert.equal(checkArityTable(v030, { version: '0.3.0-rc.2' }).ok, true, '0.3.0 形态（settings + models.catalog）元数表必须通过')
+  // 负对照①：0.3.0 形态 models.catalog 缺席 → FAIL（看护必须咬人）。
+  const missing = checkArityTable([{ descriptors: settingsDescriptors }], { version: '0.3.0-rc.2' })
+  assert.equal(missing.ok, false, '0.3.0 形态 models.catalog 缺席必须 FAIL')
+  assert.match(missing.rows.join(' '), /models\.catalog ✗描述符缺席/, '失配行必须点名 models.catalog 缺席')
+  // 负对照②：0.3.0 形态 models.catalog 元数不符 → FAIL。
+  const wrongArity = checkArityTable([{ descriptors: [...settingsDescriptors, forged('models.catalog', ['options'])] }], { version: '0.3.0-rc.2' })
+  assert.equal(wrongArity.ok, false, '0.3.0 形态 models.catalog 元数不符必须 FAIL')
+  assert.match(wrongArity.rows.join(' '), /models\.catalog ✗实得 arity=1/, '失配行必须精确落在 models.catalog 元数')
+  // 对照：同一伪造集按 0.2.1 判据（models.catalog 窗口外）→ 通过，证明 FAIL
+  // 来自代次窗口而非伪造集缺 settings。
+  const legacyShape = [{ descriptors: [...settingsDescriptors, forged('session.modelCatalog')] }]
+  assert.equal(checkArityTable(legacyShape, { version: '0.2.1-rc.2' }).ok, true, '0.2.1 形态（settings + session.modelCatalog）必须通过')
+})
+
+test('(MAINT-049/F6) 元数表判据拒绝未知版本：version 缺省/空/不可解析必须 throw（取消「缺席不 FAIL」fail-open 默认分支）— // TDD-GUARD-MAINT-049', async () => {
+  const pkg = requirePackage(baseline, 'dsh-api-remotes')
+  const { contributions, disposer } = await loadApiRemotesContributions(pkg.dir)
+  try {
+    for (const options of [{}, { version: '' }, { version: 'unknown' }]) {
+      assert.throws(
+        () => checkArityTable(contributions, options),
+        /options\.version 必填/,
+        `version=${JSON.stringify(options.version)} 必须 throw（未知版本下「两条目录绑定缺席不 FAIL」无判别性）`,
+      )
+    }
+    assert.equal(checkArityTable(contributions, { version: pkg.version }).ok, true, '显式给出真实版本时判据照常工作')
   } finally {
     await disposer()
   }
@@ -400,7 +486,9 @@ test('(FEAT-002/MAINT-014) 负相自证 ×2+：伪造宿主树（锚串缺失/�
       forgedDescriptor('settings.mutate', ['ns', 'ops', 'expectedRevision']),
       forgedDescriptor('session.modelCatalog', []),
     ] }]
-    const arity = checkArityTable(forgedContributions)
+    // F6：version 必填——用基线真实代次（forged 集含 session.modelCatalog，落在
+    // 0.2.x 窗口内），失配仍必须精确落在 2 参 update 行。
+    const arity = checkArityTable(forgedContributions, { version: requirePackage(baseline, 'dsh-api-remotes').version })
     assert.equal(arity.ok, false, 'checkArityTable 必须检出 2 参 update（MAINT-025 缺陷形状）')
     assert.ok(arity.rows.some((row) => row.includes('settings.update') && row.includes('✗')), '失配行必须指明 settings.update')
   } finally {

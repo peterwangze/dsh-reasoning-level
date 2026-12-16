@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import vm from 'node:vm'
 import { HOST_REMOTE_CONTRACT } from '../lib/host-compat.js'
-import { isStructuredFaceError } from './host-probes.mjs'
+import { isStructuredFaceError, loadClientFactory } from './host-probes.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -86,10 +86,22 @@ const DESCRIBE_VALUE = {
 }
 // modelCatalog 值锚定 session/modelCatalog result schema（groups 形状与旧
 // api.llm.models 的 groups 一致：id/name/models[].reasoning.efforts[].id）。
+// MAINT-049 F4a：0.3.0 的 ModelCatalog 类型**包含** failures 字段
+// （dsh-api-settings-controller/src/types.ts 87-92）——fixture 带非空 failures，
+// 归一必须透传（旧用例把它写死 []，等于看护「写死空数组」的缺陷实现）。
 const CATALOG_VALUE = {
   default: { provider: 'demo', model: 'm1', reasoningEffort: 'high' },
   routableProviders: ['demo'],
   groups: [{ id: 'demo', name: 'Demo', models: [{ id: 'm1', name: 'M1', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' } }] }],
+  failures: [{ provider: 'demo', message: 'demo adapter unavailable' }],
+}
+// legacy 面 spy 的返回值——故意与新面不同（不同 provider），F2b 据此证明
+// 「两面并存时结果取新面」；若客户端回退/混用 legacy，groups 断言即红。
+const LEGACY_CATALOG_VALUE = {
+  default: { provider: 'legacy', model: 'l1', reasoningEffort: 'low' },
+  routableProviders: ['legacy'],
+  groups: [{ id: 'legacy', name: 'Legacy', models: [{ id: 'l1' }] }],
+  failures: [],
 }
 
 function newHostCtx({ calls } = {}) {
@@ -121,7 +133,7 @@ function newHostCtx({ calls } = {}) {
 
 const fetchStub = async () => ({ ok: true, status: 200, json: async () => ({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
 
-function loadClient() {
+function loadClient(options = {}) {
   // 每个用例 = 一次独立挂载：页面 hook 数量随 UX-003 页面骨架增长，若沿用同一
   // store，上一用例的 view/stats 会串到下一用例（React 真实挂载不会这样）。
   stores.clear()
@@ -130,10 +142,12 @@ function loadClient() {
       __ModuleLoader__: { load(def) { sandbox.__loaded = def } },
       setInterval: () => 0,
       clearInterval: () => {},
-      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      // freezeTimers：端点超时/Toast 定时器不真正调度——「fetch 永不 resolve」类
+      // 用例不应留下 15s 挂起定时器拖慢测试进程。
+      setTimeout: options.freezeTimers === true ? () => 0 : (fn, ms) => setTimeout(fn, ms),
       clearTimeout: (t) => clearTimeout(t),
     },
-    fetch: fetchStub,
+    fetch: typeof options.fetch === 'function' ? options.fetch : fetchStub,
     AbortController,
   }
   vm.runInNewContext(readFileSync(join(root, 'lib', 'client.js'), 'utf8'), sandbox, { filename: 'lib/client.js' })
@@ -465,4 +479,345 @@ test('(MAINT-022/R0-F1) describe 失败时错误文本进入页面（loading 态
   assert.ok(findText(tree, '读取失败'), '错误提示必须可见（R0-F1：notice 需在 loading 态渲染）')
   assert.ok(findText(tree, '演示错误'), '宿主错误文本必须透出（信封 error.message）')
   assert.ok(!findText(tree, '加载中'), '失败后不得停留在无差别 loading 态')
+})
+
+// ── MAINT-049：DSH 0.3.0 模型目录面（session.modelCatalog → models.catalog）──
+// 判据锚点：0.3.0-rc.2 asar 描述符 `@deepseek-ai/dsh-api-settings-controller#models/catalog`
+// （0 参），返回值经 api-gateway invoke 收敛为 {ok,value|error} 信封；官方消费
+// 先例 dsh-client-ui-settings-models `await ctx.remote.models.catalog()`。
+// 适配层要求「新面优先、仅命名空间/方法缺席才回退 legacy；两绑定皆缺 = 结构化
+// 错误点名两条绑定 + 宿主版本不兼容」。
+
+/**
+ * 0.3.0 形态 ctx：remote.models.catalog 在场。**默认同时挂 legacy session spy**
+ * （F2c：只把 remote.session 置 undefined 时，「新面在场不得回退 legacy」断言
+ * 恒真、无判别性——spy 在场才能证明客户端确实没走回退链）；`session:false`
+ * 才模拟 0.3.0 真实形状（方法已移除），传对象则用自定义 legacy 桩。
+ */
+function newCatalogCtx({ calls, catalog, session } = {}) {
+  const ctx = newHostCtx({ calls })
+  const baseGet = ctx.get
+  const modelsFace = {
+    catalog: async (...args) => {
+      calls?.push(['models.catalog', args.length])
+      return typeof catalog === 'function' ? catalog() : { ok: true, value: CATALOG_VALUE }
+    },
+  }
+  const sessionFace = session === false
+    ? undefined
+    : (session !== undefined
+        ? session
+        : {
+            modelCatalog: async (...args) => {
+              calls?.push(['session.modelCatalog', args.length])
+              return { ok: true, value: LEGACY_CATALOG_VALUE }
+            },
+          })
+  ctx.get = (name) => {
+    if (name === 'remote.models') return modelsFace
+    if (name === 'remote.session') return sessionFace
+    return baseGet(name)
+  }
+  return ctx
+}
+
+/** calls 中的 legacy session.modelCatalog 调用（兼容字符串/元组两种桩形态）。 */
+function legacyCatalogCalls(calls) {
+  return calls.filter((entry) => entry === 'session.modelCatalog'
+    || (Array.isArray(entry) && entry[0] === 'session.modelCatalog'))
+}
+
+function pageOf(factoryExports, ctx) {
+  const registered = applyToRegistry(factoryExports, ctx)
+  assert.equal(registered.length, 1)
+  const pageElement = registered[0].render({})
+  return { pageElement, pageTag: pageElement.tag, pageProps: pageElement.props }
+}
+
+const PROBE_BUTTON_LABEL = '一键探测思考档位（写回模型能力声明）'
+
+function probeButtonOf(pageTree) {
+  const components = []
+  collectComponents(pageTree, components)
+  const header = components.find(([name]) => name === 'PageHeader')
+  assert.ok(header, 'PageHeader must be reachable')
+  const headerTree = header[1](header[2])
+  const button = findButton(headerTree, PROBE_BUTTON_LABEL)
+  assert.ok(button, 'PageHeader 必须渲染探测按钮')
+  return button
+}
+
+/** 端点 fetch 桩：/reasoning-level-models 返回给定目录，其余（stats）返回空统计。 */
+function feedFetch(feed) {
+  return async (url) => (url === '/reasoning-level-models'
+    ? { ok: true, status: 200, json: async () => feed }
+    : { ok: true, status: 200, json: async () => ({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) })
+}
+
+function diagnosticsTreeOf(tree) {
+  const components = []
+  collectComponents(tree, components)
+  const diagnostics = components.find(([name]) => name === 'DiagnosticsPanel')
+  assert.ok(diagnostics, 'DiagnosticsPanel must be reachable')
+  return diagnostics[1](diagnostics[2])
+}
+
+test('(MAINT-049) 0.3.0 形态：remote.models.catalog 信封归一为 {groups,failures}（failures 透传），探测按钮可用 — // TDD-GUARD-MAINT-049', async () => {
+  const calls = []
+  const factoryExports = loadClient()
+  const ctx = newCatalogCtx({ calls })
+  const { pageElement, pageTag, pageProps } = pageOf(factoryExports, ctx)
+  const api = pageElement.props.api
+
+  const response = await api.llm.models()
+  assert.equal(response.result.ok, true, '0.3.0 形态必须成功')
+  assert.equal(
+    JSON.stringify(response.result.value),
+    JSON.stringify({ groups: CATALOG_VALUE.groups, failures: CATALOG_VALUE.failures }),
+    '新面归一：groups 与 failures 均原样透传（F4a：0.3.0 ModelCatalog 类型含 failures，禁止写死 []）',
+  )
+  assert.ok(calls.some((entry) => Array.isArray(entry) && entry[0] === 'models.catalog'), '必须调用 remote.models.catalog')
+  assert.deepEqual(legacyCatalogCalls(calls), [], '新面在场时不得回退 legacy（ctx 挂有 legacy spy——断言非恒真）')
+
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(10)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  await sleep(10)
+  const button = probeButtonOf(tree)
+  assert.equal(button.props.disabled, false, 'catalog 提供目标时探测按钮必须可用')
+  assert.ok(!findText(tree, '模型目录不可用'), '成功路径不得出现降级告警')
+})
+
+test('(MAINT-049) 0.3.0 形态裸值兜底：catalog 直接返回 {groups}（非信封）仍归一成功 — // TDD-GUARD-MAINT-049', async () => {
+  const calls = []
+  const factoryExports = loadClient()
+  const ctx = newCatalogCtx({ calls, catalog: () => CATALOG_VALUE })
+  const { pageElement } = pageOf(factoryExports, ctx)
+  const response = await pageElement.props.api.llm.models()
+  assert.equal(response.result.ok, true, '裸值形状必须被兜底兼容')
+  assert.equal(JSON.stringify(response.result.value.groups), JSON.stringify(CATALOG_VALUE.groups))
+})
+
+test('(MAINT-049) 0.2.x 形态：session.modelCatalog 回退链原样保留（failures 透传） — // TDD-GUARD-MAINT-049', async () => {
+  const calls = []
+  const factoryExports = loadClient()
+  const ctx = newHostCtx({ calls })
+  const { pageElement } = pageOf(factoryExports, ctx)
+  const response = await pageElement.props.api.llm.models()
+  assert.equal(response.result.ok, true)
+  assert.equal(JSON.stringify(response.result.value.groups), JSON.stringify(CATALOG_VALUE.groups))
+  assert.equal(legacyCatalogCalls(calls).length, 1, 'legacy 绑定必须被调用恰一次')
+  assert.equal(calls.some((entry) => Array.isArray(entry) && entry[0] === 'models.catalog'), false, 'legacy 宿主不得调用不存在的 models.catalog')
+})
+
+test('(MAINT-049/R3) 双绑定皆缺：结构化错误点名两条绑定，页面显示可见降级告警 + 按钮禁用原因 — // TDD-GUARD-MAINT-049', async () => {
+  const factoryExports = loadClient()
+  const ctx = newHostCtx()
+  const baseGet = ctx.get
+  ctx.get = (name) => ((name === 'remote.models' || name === 'remote.session') ? undefined : baseGet(name))
+  const { pageElement, pageTag, pageProps } = pageOf(factoryExports, ctx)
+
+  const response = await pageElement.props.api.llm.models()
+  assert.equal(response.result.ok, false, '两绑定皆缺必须结构化失败（禁裸 TypeError）')
+  const message = response.result.error.message
+  assert.match(message, /remote\.models\.catalog/, '错误必须点名新面绑定')
+  assert.match(message, /remote\.session\.modelCatalog/, '错误必须点名 legacy 绑定')
+  assert.match(message, /宿主版本不兼容/, '错误必须传达宿主版本不兼容含义（P8 可操作）')
+
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(20)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  await sleep(20)
+  // 可见降级（R3）：不只在 title 里——页面根必须有 role=alert 文本行。
+  assert.ok(findText(tree, '模型目录不可用'), '空目标必须渲染可解释告警行')
+  assert.ok(findText(tree, 'remote.models.catalog') && findText(tree, 'remote.session.modelCatalog'), '告警必须点名两条绑定')
+  const button = probeButtonOf(tree)
+  assert.equal(button.props.disabled, true, '无目标时按钮必须禁用')
+  assert.match(button.props.title, /模型目录不可用/, '按钮 title 必须带不可用原因')
+})
+
+// F1（复审 BLOCKER）：旧用例的 feed 只有 catalog 已有的 demo/m1 + 被跳过的
+// demo-router/m9，期望 2 完全能被 catalog 单独满足——删掉 client.js 的 feed
+// 循环仍全绿（无判别性）。现在 feed 提供 catalog 没有的 demo/m3，期望 3；
+// 并新增「catalog 为空、feed 独供目标」用例（期望 1、按钮可用）。
+test('(MAINT-049/R2) 目标合并：feed 提供 catalog 没有的 demo/m3 → 去重/跳过后共 3 个 — // TDD-GUARD-MAINT-049', async () => {
+  const feed = {
+    version: 1,
+    routes: [],
+    models: [
+      { provider: 'demo', model: 'm1' },
+      { provider: 'demo', model: 'm1' },       // 同源重复
+      { provider: 'demo', model: 'm3' },       // catalog 没有的模型——feed 循环被删即 3→2
+      { provider: 'demo-router', model: 'm9' }, // -router 组必须跳过
+    ],
+    params: [],
+    modalities: [],
+  }
+  const factoryExports = loadClient({ fetch: feedFetch(feed) })
+  // 目录只有 demo/m1 + demo/m2（无 m3）——不是「空目录」，变量与标题如实描述。
+  const catalogWithM1M2 = { ok: true, value: { groups: [{ id: 'demo', name: 'Demo', models: [{ id: 'm1' }, { id: 'm2' }] }] } }
+  const ctx = newCatalogCtx({ catalog: () => catalogWithM1M2 })
+  const { pageTag, pageProps } = pageOf(factoryExports, ctx)
+
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  await sleep(30)
+
+  const diagnosticsTree = diagnosticsTreeOf(tree)
+  // feed: demo/m1（与目录重复，跨源去重）+ demo/m3（目录没有）；catalog: demo/m2；
+  // -router 组跳过 → 3。
+  assert.ok(findText(diagnosticsTree, '可探测模型：3 个'), `目标必须为 3（feed 独供 m3 + 跨源去重 + 跳过 -router），实际树：${JSON.stringify(diagnosticsTree).slice(0, 400)}`)
+  const button = probeButtonOf(tree)
+  assert.equal(button.props.disabled, false, '两源合并后按钮必须可用')
+})
+
+test('(MAINT-049/R2) catalog 为空数组、feed 独供 demo/m3 → 1 个目标且探测按钮可用（不依赖远端目录）— // TDD-GUARD-MAINT-049', async () => {
+  const feed = { version: 1, routes: [], models: [{ provider: 'demo', model: 'm3' }], params: [], modalities: [] }
+  const factoryExports = loadClient({ fetch: feedFetch(feed) })
+  const emptyGroupsCatalog = { ok: true, value: { groups: [] } }
+  const ctx = newCatalogCtx({ catalog: () => emptyGroupsCatalog })
+  const { pageTag, pageProps } = pageOf(factoryExports, ctx)
+
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  await sleep(30)
+
+  const diagnosticsTree = diagnosticsTreeOf(tree)
+  assert.ok(findText(diagnosticsTree, '可探测模型：1 个'), `catalog 为空时 feed 必须独立供给目标（期望 1），实际树：${JSON.stringify(diagnosticsTree).slice(0, 400)}`)
+  const button = probeButtonOf(tree)
+  assert.equal(button.props.disabled, false, '远端目录为空但端点有目标时按钮必须可用')
+  assert.ok(!findText(tree, '模型目录不可用'), '有目标时不得出现降级告警')
+})
+
+test('(MAINT-049/F2) 新面调用抛错且 legacy 在场：result.ok=false、文案点名 remote.models.catalog 调用失败、legacy spy 零调用（不得静默回退）— // TDD-GUARD-MAINT-049', async () => {
+  const calls = []
+  const factoryExports = loadClient()
+  const ctx = newCatalogCtx({ calls, catalog: () => { throw new Error('gateway exploded') } })
+  const { pageElement } = pageOf(factoryExports, ctx)
+  const response = await pageElement.props.api.llm.models()
+  assert.equal(response.result.ok, false, '新面抛出的业务错误必须原样上报（不得回退成 legacy 成功）')
+  assert.match(response.result.error.message, /remote\.models\.catalog 调用失败/, '错误必须点名新面绑定与「调用失败」性质')
+  assert.match(response.result.error.message, /gateway exploded/, '错误必须保留原始报错文本')
+  assert.equal(legacyCatalogCalls(calls).length, 0, 'legacy spy 调用次数必须为 0——新面失败时静默回退会掩盖真实失败')
+})
+
+test('(MAINT-049/F2) 两面并存且都成功：只调用 models.catalog，结果取新面（legacy spy 零调用）— // TDD-GUARD-MAINT-049', async () => {
+  const calls = []
+  const factoryExports = loadClient()
+  const ctx = newCatalogCtx({ calls })
+  const { pageElement } = pageOf(factoryExports, ctx)
+  const response = await pageElement.props.api.llm.models()
+  assert.equal(response.result.ok, true)
+  assert.equal(
+    JSON.stringify(response.result.value.groups),
+    JSON.stringify(CATALOG_VALUE.groups),
+    '结果必须取新面目录（legacy spy 返回的是 legacy/l1——混入即证明回退链错误）',
+  )
+  assert.equal(calls.filter((entry) => Array.isArray(entry) && entry[0] === 'models.catalog').length, 1, 'models.catalog 必须被调用恰一次')
+  assert.equal(legacyCatalogCalls(calls).length, 0, '两面并存时不得调用 legacy')
+})
+
+test('(MAINT-049/F4) groups 非数组 → 形状错误（不静默成空目录）；failures 非数组 → 归一 [] — // TDD-GUARD-MAINT-049', async () => {
+  const factoryExports = loadClient()
+  // groups 是对象（非数组）：必须 FAIL，不得静默成 {groups:[]}。
+  const badGroups = newCatalogCtx({ catalog: () => ({ ok: true, value: { groups: { demo: [] } } }) })
+  const badResponse = await pageOf(factoryExports, badGroups).pageElement.props.api.llm.models()
+  assert.equal(badResponse.result.ok, false, 'groups 非数组必须按形状错误失败')
+  assert.match(badResponse.result.error.message, /groups 字段不是数组/, '错误必须点名 groups 非数组')
+
+  // failures 非数组：归一为 []（数组才透传，上一条用例已断言非空透传）。
+  const badFailures = newCatalogCtx({ catalog: () => ({ ok: true, value: { groups: [], failures: { bad: true } } }) })
+  const failuresResponse = await pageOf(factoryExports, badFailures).pageElement.props.api.llm.models()
+  assert.equal(failuresResponse.result.ok, true)
+  assert.equal(JSON.stringify(failuresResponse.result.value.failures), '[]', 'failures 非数组必须归一 []')
+})
+
+test('(MAINT-049/F4) 抛错载荷无字符串 message：JSON.stringify 保真，不得出现 [object Object] — // TDD-GUARD-MAINT-049', async () => {
+  const factoryExports = loadClient()
+  const ctx = newCatalogCtx({ catalog: () => { throw { code: 'E_GATEWAY' } } })
+  const response = await pageOf(factoryExports, ctx).pageElement.props.api.llm.models()
+  assert.equal(response.result.ok, false)
+  const message = response.result.error.message
+  assert.doesNotMatch(message, /\[object Object\]/, '错误文本不得退化成 [object Object]')
+  assert.match(message, /E_GATEWAY/, '纯对象错误必须经 JSON.stringify 保真透出')
+})
+
+test('(MAINT-049/F3) 自有端点仍在加载（fetch 永不 resolve）且 catalog 已失败：不得误报「模型目录不可用」— // TDD-GUARD-MAINT-049', async () => {
+  const neverFetch = async (url) => {
+    if (url === '/reasoning-level-models') return new Promise(() => {})
+    return { ok: true, status: 200, json: async () => ({ since: Date.now(), totalCalls: 0, models: {}, recent: [], blacklist: {} }) }
+  }
+  const factoryExports = loadClient({ fetch: neverFetch, freezeTimers: true })
+  const ctx = newCatalogCtx({ catalog: () => { throw new Error('catalog gateway down') } })
+  const { pageTag, pageProps } = pageOf(factoryExports, ctx)
+
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  await sleep(30)
+  // probeSourcesSettled 必须是 &&：modelsFeed 仍为 null（加载中）时，即便 catalog
+  // 已失败也不得提前下「模型目录不可用」结论（变异成 || 此处必红）。
+  assert.ok(!findText(tree, '模型目录不可用'), '自有端点加载中不得提前告警（probeSourcesSettled 必须 && 而非 ||）')
+})
+
+test('(MAINT-049/F3) 空目标文案按事实分支：目录返回组但全被过滤 → 点名组数；两源都成功且目录为空 → 暂无可探测模型 — // TDD-GUARD-MAINT-049', async () => {
+  const emptyFeed = { version: 1, routes: [], models: [], params: [], modalities: [] }
+  // 分支②：目录成功返回 1 组，但该组是 -router（唯一模型被过滤）。
+  const factoryExports = loadClient({ fetch: feedFetch(emptyFeed) })
+  const filteredCtx = newCatalogCtx({
+    catalog: () => ({ ok: true, value: { groups: [{ id: 'demo-router', models: [{ id: 'm9' }] }] } }),
+  })
+  const filteredPage = pageOf(factoryExports, filteredCtx)
+  resetHooks('ReasoningPage'); filteredPage.pageTag(filteredPage.pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const filteredTree = filteredPage.pageTag(filteredPage.pageProps)
+  await sleep(30)
+  assert.ok(findText(filteredTree, '返回 1 组，但组内模型全部被过滤'), '分支②必须如实说明「返回 N 组但均被过滤」')
+  assert.ok(findText(filteredTree, '模型目录不可用'), '目标为 0 时告警行仍须可见')
+
+  // 分支③：两源都成功、目录为空 → 「暂无可探测模型」。
+  const factoryExports2 = loadClient({ fetch: feedFetch(emptyFeed) })
+  const emptyCtx = newCatalogCtx({ catalog: () => ({ ok: true, value: { groups: [] } }) })
+  const emptyPage = pageOf(factoryExports2, emptyCtx)
+  resetHooks('ReasoningPage'); emptyPage.pageTag(emptyPage.pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const emptyTree = emptyPage.pageTag(emptyPage.pageProps)
+  await sleep(30)
+  assert.ok(findText(emptyTree, '暂无可探测模型'), '分支③必须说明「暂无可探测模型」')
+})
+
+test('(MAINT-049/F7) REMOTE_MODEL_CATALOG_BINDINGS 集合 === HOST_REMOTE_CONTRACT.methods 中带 since/until 的目录方法集（双写清单机器锚定）— // TDD-GUARD-MAINT-049', () => {
+  const factorySource = loadClientFactory().factory.toString()
+  const match = /const REMOTE_MODEL_CATALOG_BINDINGS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(factorySource)
+  assert.ok(match, 'client.js 工厂内必须保留 REMOTE_MODEL_CATALOG_BINDINGS 数据字面量')
+  const literal = vm.runInNewContext('[' + match[1] + ']', {})
+  const contractBindings = Object.entries(HOST_REMOTE_CONTRACT.methods)
+    .filter(([key]) => /catalog$/i.test(key))
+    .filter(([, spec]) => typeof spec.since === 'string' || typeof spec.until === 'string')
+    .map(([key]) => 'remote.' + key)
+  assert.deepEqual([...literal].sort(), contractBindings.sort(), '页头绑定清单与契约 methods 的目录方法集必须一致（F7 双写漂移守护）')
+  assert.equal(new Set(literal).size, literal.length, 'REMOTE_MODEL_CATALOG_BINDINGS 不得含重复项')
+})
+
+test('(MAINT-049 NIT) 页面刷新一并重拉模型目录：onRefresh 必须同步触发一次 models.catalog（目录告警可随刷新消除）— // TDD-GUARD-MAINT-049', async () => {
+  const calls = []
+  const factoryExports = loadClient()
+  const ctx = newCatalogCtx({ calls })
+  const { pageTag, pageProps } = pageOf(factoryExports, ctx)
+
+  resetHooks('ReasoningPage'); pageTag(pageProps); await sleep(30)
+  resetHooks('ReasoningPage')
+  const tree = pageTag(pageProps)
+  const components = []
+  collectComponents(tree, components)
+  const header = components.find(([name]) => name === 'PageHeader')
+  assert.ok(header, 'PageHeader must be reachable')
+  const countCatalogCalls = () => calls.filter((entry) => Array.isArray(entry) && entry[0] === 'models.catalog').length
+  const before = countCatalogCalls()
+  // 同步判据：models.catalog 在 api.llm.models() 的首个 await 之前同步发起，
+  // 因此 onRefresh() 返回时计数必须 +1（不靠等待定时器，避免假绿）。
+  header[2].onRefresh()
+  assert.equal(countCatalogCalls(), before + 1, 'refresh() 必须重拉目录（否则目录失败告警只能靠重挂载页面消失）')
 })
