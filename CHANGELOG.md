@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.0 (2026-12-16)
+
+### Fixed
+- **DSH 0.3.0 模型目录方法迁移让「一键探测」永久变灰（MAINT-049）**：0.3.0-rc.2 移除了 `remote.session.modelCatalog`，改为 `remote.models.catalog`（0 参、经 gateway 返回 `{ok,value}` / `{ok,error}` 信封）。插件此前只调旧面并吞掉异常，导致探测目标为空、按钮 disabled 且页面不说明原因。现在按「新面优先（信封/裸值双兼容）→ 仅命名空间或方法缺席才回退 legacy」解析；两条绑定都缺时页面顶部以 `role="alert"` 点名两条绑定，按钮 title 同源。探测目标优先自有端点 `/reasoning-level-models`，catalog 仅作回退。
+
+### Added
+- **宿主能力注册表（FEAT-010）**：`lib/host-capabilities.js` 登记 11 条能力 × 4 个依赖平面（client-remote / host-service / host-event / loader-seam），绑定只引用契约与台账、不复制代次窗口；导出 `resolveBindings/resolveCapabilities/requiredAbsent/capabilityMatrix` 与单源版本比较器（`test/host-probes.mjs` 改为复用，不再双写）。
+- **host-doctor 能力矩阵与退出码语义（FEAT-010）**：`--json`（schema `host-doctor/2`，单行、无 ANSI）、`--strict`（DRIFT → 1；能力矩阵不可诊断 → 2，fail-closed）；文本输出在摘要后追加能力矩阵（窗口层 status + 在场层探针状态 + remedy），旧输出逐行保留、退出码仍在末行。
+- **双代契约夹具与生成器（FEAT-010）**：`scripts/host-contract-snapshot.mjs` 从宿主树提取描述符快照；0.2.1-rc.2（135 张）与 0.3.0-rc.2（170 张）入库，测试强制夹具 ↔ 契约窗口互证（半开区间，改窗口即红）。
+- **运行时能力投影与诊断页矩阵（FEAT-011）**：`contractHealth.hostCapabilities` 随 stats 出网（服务 / 事件 / loader 接缝 / 原生选择实测四类观测；畸形输入不抛、异常降级不影响启动）；设置 → 诊断新增「宿主能力矩阵」卡（宿主 7 行 + 客户端自报 3 行、5 列、`present/absent/unknown` 三态、加载中/失败/空矩阵/旧宿主四形态文案）。
+- 兼容矩阵、doctor 用法与退出码、诊断页读法写入 README 与 VERIFICATION；`package.json files` 补 `lib/host-capabilities.js`（打包 14 文件）。
+
+### Notes
+- 版本 0.11.1 → 0.12.0（MINOR）。配置 schema 无变更；无数据迁移；`engines.dsh` 未声明（保持对 0.1.x/0.2.x 用户的安装兼容）。
+- 安装或更新后请**完全退出并重开 DSH**。
+- 质量依据：`node --test test/*.test.mjs` **400/400**；`client-smoke` OK；`host:doctor` 0.3.0-rc.2 活树 P11/F0/D2、0.2.1-rc.2 锁版基线 P12/F0/D0/S1（两代 exit 0）；`npm pack` 14 文件；独立审查：MAINT-049 R1、FEAT-010 R1、FEAT-011 R2 均 **APPROVED_WITH_NOTES/0**（报告见 `.governance/review-*-report.md`）。
+
 ## 0.11.1 (2026-11-24)
 
 ### Fixed
