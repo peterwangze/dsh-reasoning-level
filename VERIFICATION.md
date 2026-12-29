@@ -170,28 +170,60 @@ $env:DSH_ASAR = "D:/app/dsh/resources/app.asar"; npm run host:doctor
    过时 → 更新探针锚串与 `HOST_PROVENANCE` 出处行；
 3. **一个 commit** 承载本次复核结论，判别测试红→绿闭环。
 
-## 2.6 兼容性回归：能力矩阵与诊断面板（FEAT-010 切片 B，v0.12.0）
+## 2.6 兼容性回归：能力矩阵与诊断面板（FEAT-010 切片 B，v0.12.0；0.4.0-rc.1 兼容面 FEAT-012）
 
 ```powershell
-# 1) 全量回归（纯投影 + 运行时 stats 两分支 + 客户端自报行 + 既有端点/渲染契约；基线 373 → 400 条）
+# 1) 全量回归（纯投影 + 运行时 stats 两分支 + 客户端自报行 + 既有端点/渲染契约；当前 448 条）
 node --check lib/index.js; node --check lib/client.js; node --check lib/host-capabilities.js
 node --test test/*.test.mjs
 node scripts/client-smoke.mjs
 
-# 2) 两代宿主 doctor（窗口层）：0.3.0 活树 P11/F0/D2；0.2.1 锁版基线 P12/F0/D0/S1
+# 2) 三代宿主 doctor（窗口层 + 在场层）：
+#    0.4.0-rc.1 活树（asar 提取树）P14/F0/D0/S0，exit 0（--strict 亦 exit 0）
+#    0.2.1-rc.2 锁版基线 P13/F0/D0/S1（#13 加载器接缝包不在 devDeps 锁版，预期 SKIP-UNRESOLVED），exit 0
 $env:DSH_ASAR = "D:/app/dsh/resources/app.asar"; npm run host:doctor
 npm run host:doctor -- --tree node_modules
+npm run host:doctor -- --json      # 单行 schema host-doctor/2；0.4 活树 summary.total = 14
+npm run host:doctor -- --strict    # 0.4 活树 P14/F0/D0/S0 → exit 0
 
-# 3) 在场层断言（机器看护，无需人工截图；runtime 文件看护 stats 两分支与 feed 形状）
+# 3) 三代契约夹具（离线，零宿主环境依赖）：0.2.1-rc.2 / 0.3.0-rc.2 / 0.4.0-rc.1
+#    夹具目录精确集合、schema/包清单/描述符地板（>100）；0.4 夹具含
+#    @deepseek-ai/dsh-api-settings-controller#models/catalog、不含
+#    @deepseek-ai/dsh-api-session-controller#session/modelCatalog（175 张描述符）。
+node --test test/host-contract-fixtures.test.mjs test/host-capabilities.test.mjs test/host-doctor-cli.test.mjs
+#    重生成 0.4 夹具（与仓库文件逐字节一致）：
+#    node scripts/host-contract-snapshot.mjs tmp\doctor-asar-cache\dsh\node_modules --out test\fixtures\host\0.4.0-rc.1.json
+
+# 4) 0.4 探针判别性（合成最小宿主树，不依赖本机 tmp 缓存/真实 DSH 安装）：
+node --test test/host-probes-040.test.mjs
+
+# 5) 在场层断言（机器看护，无需人工截图；runtime 文件看护 stats 两分支与 feed 形状）
 node --test test/host-capability-projection.test.mjs test/host-capability-runtime.test.mjs test/client-host-face-compat.test.mjs
 ```
 
-- **两代绑定矩阵**：0.3.0+ 模型目录命中 `remote.models.catalog`（新面优先）；≤0.2.x 回退
+- **三代绑定矩阵**：0.3.0+ / 0.4.0-rc.1 模型目录命中 `remote.models.catalog`（新面优先）；≤0.2.x 回退
   `remote.session.modelCatalog`（诊断页标签「在场（legacy 绑定）」，计入在场）。
   `hostCapabilities` **只随 `stats.contractHealth` 增量出网**（既有键原样保留）；
   models feed 的 `contractHealth` 形状仍被既有端点契约锁定为 `{ok,missing}`，诊断页按
   「feed 缺字段 → 回落 stats」消费——**models feed 形状不变，stats 侧仅增量字段**
   （`test/host-capability-runtime.test.mjs` 对三种宿主形态逐条断言）。
+- **0.4.0-rc.1 兼容面（MAINT-051 / FEAT-012，探针 #2/#6/#12/#14）**：
+  - S6 事件代次：`agent/request-finish` 自 0.3.0-rc.4 起替代 legacy
+    `agent/request-error`（`HOST_EVENT_CONTRACT` 半开窗口 `[since, until)`）；探针 #2
+    从目标树取宿主版本（dsh 元包优先，回退 dsh-agent-loop）选代次事件，未知/不可解析
+    版本 fail-closed。0.4.0-rc.1 期望 `agent/request-finish` 锚命中，不要求 legacy 事件。
+  - S8/S12：0.4.0-rc.1 的 payload schema（`reasoningEffort: z.string().min(1).transform(brandString).exactOptional()`）
+    与 `AgentModel`（`current()` / `select(selection)` → `session.append("model/selection")`）
+    位于 `@deepseek-ai/dsh-agent` 的运行时入口 `lib/index.js`（`lib/types/*.js` 的声明
+    副本不计数——探针只认运行时入口）；`dsh-agent-loop` 仍持有守卫串 `use agent.model.select()
+    before step preparation`、`agent/status` 与 `this.model.current()`。探针 #6/#12 在
+    dsh-agent 命中新锚并保留 loop 的 status < capture 时序判据；证据输出 dsh-agent@版本
+    与行号。分支覆盖：0.2.1 legacy 注入点、0.2.2 loop select、0.3.0+ dsh-agent AgentModel，
+    均保持 PASS（0.3.0-rc.2 已通过真实树 #6/#12 实测）。
+  - S4 静态注入：`HOST_SERVICES.serverInject` 仅 `['llm']`（不依赖 `timer`/`std:timer`）。
+    探针 #14 逐键验证目标宿主提供者锚（`llm` → `dsh-llm` `super(ctx, "llm")`）；未知键
+    （如误加回的 `timer`/`std:timer`）FAIL 并点名「无已知服务提供者锚，静态注入会阻止
+    插件激活」；`llm` 包不可解析按 BM-3 记 SKIP-UNRESOLVED。
 - **矩阵断言**：设置 → 诊断 → 「宿主能力矩阵」五列（能力/平面/级别/在场/说明）；
   宿主 7 行 + 客户端 3 行；三态汇总 `在场 x / 缺失 y / 未知 z`；缺失行 `rl-status-bad`、
   未知行中性（`.rl-capability-unknown`）；宿主无矩阵时按 stats 生命周期区分：加载中 →
@@ -207,9 +239,22 @@ node --test test/host-capability-projection.test.mjs test/host-capability-runtim
   3. 删除 deferInject 分支的 `hostCapabilities` → runtime-2 红（两分支自动看护）；
   4. 注册表新增 dummy client-remote 能力 → B-5 parity 红（镜像映射双向覆盖）；
   5. 把「rows 为空」分支改回旧宿主文案 → B-12 红（空矩阵 ≠ 旧宿主）。
+  6. 0.4 合成树删除 `agent/request-finish` 锚 → 探针 #2 DRIFT；旧代树删除
+     `agent/request-error` 锚 → DRIFT（`test/host-probes-040.test.mjs`）；
+  7. 0.4 合成树删除 `dsh-agent` 新 schema 锚（loop 无旧锚）→ 探针 #6 DRIFT；
+  8. 0.4 合成树删除 `dsh-agent` `select(selection)` 锚 / 移除 loop `agent/status` /
+     删除 `this.model.current()` / status 与 capture 时序倒置 → 探针 #12 DRIFT；
+  9. `serverInject` 改为 `['timer']` 或 `['llm','timer']` / 删除 `dsh-llm` 的
+     `super(ctx, "llm")` 提供者锚 → 探针 #14 FAIL（经 live 分级为 DRIFT）；`llm` 包
+     不可解析 → SKIP-UNRESOLVED；
+  10. 旧两夹具文件字节不得改动（`git diff -- test/fixtures/host/0.2.1-rc.2.json
+      test/fixtures/host/0.3.0-rc.2.json` 为空）；0.4 夹具重生成须与仓库文件一致。
 - **fail-soft**：投影/快照任何异常只降级诊断卡（空矩阵），不得影响 boot 与数据面；异常时
   `hostCapabilities` 仍以空矩阵出现在 stats（不做响应形状的其它变更）；`presence` 未观测
   字段一律 unknown，不臆造成缺席。
+- **验证边界（FEAT-012）**：本轮仅做 doctor 对 0.4.0-rc.1 宿主树的静态验证、夹具离线
+  断言与合成树变异测试；本机桌面宿主未重新加载插件，未做 0.4.0-rc.1 真机运行/金丝雀
+  回归（真机流程见 §3 层 1）。
 
 ## 3. 验证流程（三层防线）
 

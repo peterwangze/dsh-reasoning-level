@@ -22,7 +22,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const HOST = Object.freeze({ version: '0.3.0-rc.2', tree: 'C:/tmp/host-tree/node_modules', source: 'tree', requestedSource: 'tree' })
 const CAPS = Object.freeze({ version: '0.3.0-rc.2', rows: [], requiredAbsent: [] })
 
-/** 13 条探针的假结果（真实 PROBES 的 id/touchpoint/level；状态可逐条覆盖）。 */
+/** PROBES.length 条探针（当前 14）的假结果（真实 PROBES 的 id/touchpoint/level；状态可逐条覆盖）。 */
 function probesWith(defaultStatus = 'PASS', overrides = {}) {
   return PROBES.map((probe) => ({
     id: probe.id,

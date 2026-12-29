@@ -10,8 +10,8 @@
  *    所有 ref 可解析、无孤儿，provenance 绑定 ref 必须与该能力 provenance 一致；
  *  · 反向覆盖——契约 methods 的每个方法至少被一条能力绑定（F5）；
  *  · 四平面覆盖——client-remote/host-service/host-event/loader-seam 各至少 1 条；
- *  · 代次解析——0.2.1-rc.2 走 legacy session.modelCatalog、0.3.0-rc.2 走
- *    models.catalog；0.1.0（早于两条绑定窗口）→ unsupported；modelCatalog 自
+ *  · 代次解析——0.2.1-rc.2 走 legacy session.modelCatalog、0.3.0-rc.2 与
+ *    0.4.0-rc.1 走 models.catalog；0.1.0（早于两条绑定窗口）→ unsupported；modelCatalog 自
  *    F4 起为 optional（探测目标优先自有端点），0.1.0 的 requiredAbsent 为空是
  *    如实结果而非退化（required 能力的绑定均无代次窗口）；非法版本 fail-closed
  *    （结构化错误点名能力 id 与实得版本）；
@@ -218,6 +218,19 @@ test('(FEAT-010) resolveCapabilities 0.3.0-rc.2：modelCatalog 命中 models.cat
   assert.equal(bindings.find((binding) => binding.ref === 'methods.models.catalog').inWindow, true)
 })
 
+test('(FEAT-010) resolveCapabilities 0.4.0-rc.1：modelCatalog 命中 models.catalog（legacy=false）', () => {
+  const row = resolveCapabilities('0.4.0-rc.1').find((candidate) => candidate.id === 'modelCatalog')
+  assert.equal(row.status, 'ok')
+  assert.equal(row.binding.ref, 'methods.models.catalog')
+  assert.equal(row.binding.inWindow, true)
+  assert.equal(row.binding.legacy, false)
+  assert.equal(row.legacy, false)
+  // 0.4.0-rc.1 仍使用 models.catalog 新面；legacy session.modelCatalog 保持窗口外
+  const bindings = resolveBindings('modelCatalog', '0.4.0-rc.1')
+  assert.equal(bindings.find((binding) => binding.ref === 'methods.session.modelCatalog').inWindow, false)
+  assert.equal(bindings.find((binding) => binding.ref === 'methods.models.catalog').inWindow, true)
+})
+
 test('(FEAT-010) resolveCapabilities 0.1.0：modelCatalog unsupported（早于 since）；F4 后不再进 requiredAbsent', () => {
   const rows = resolveCapabilities('0.1.0')
   const row = rows.find((candidate) => candidate.id === 'modelCatalog')
@@ -264,7 +277,7 @@ test('(FEAT-010) 非法/缺失宿主版本 fail-closed：结构化错误点名�
 })
 
 test('(FEAT-010) capabilityMatrix：行数/回显/requiredAbsent 一致，行含 probe/probeStatus/remedy（F3）', () => {
-  for (const version of ['0.1.0', '0.2.1-rc.2', '0.3.0-rc.2']) {
+  for (const version of ['0.1.0', '0.2.1-rc.2', '0.3.0-rc.2', '0.4.0-rc.1']) {
     const matrix = capabilityMatrix(version)
     assert.equal(matrix.version, version)
     assert.equal(matrix.rows.length, HOST_CAPABILITIES.length)

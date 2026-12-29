@@ -9,7 +9,7 @@
  * vm 加载 / dynamic import），零写入零网络（doctor 安全约束）。
  *
  * 断言数据源（单一清单，不维护第二份）：lib/host-compat.js 契约常量
- * HOST_EVENTS / HOST_REMOTE_CONTRACT / HOST_PROVENANCE。探针仅携带三类自有
+ * HOST_EVENTS / HOST_EVENT_CONTRACT / HOST_SERVICES / HOST_REMOTE_CONTRACT / HOST_PROVENANCE。探针仅携带三类自有
  * 知识（均有出处注释）：① T 级锚串的**形态**（引号/尾随逗号等判别性包装——
  * 值本身来自契约常量）；② 描述符 id 的 controller 前缀映射（真实 bundle 观测，
  * HOST_PROVENANCE C4）；③ 条目 4 超集方法面与条目 10 白名单基线（§4.2 实证清单）。
@@ -32,7 +32,9 @@ import { dirname, join, relative, resolve } from 'node:path'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { HOST_EVENTS, HOST_LOADER_SEAM, HOST_REMOTE_CONTRACT, HOST_PROVENANCE } from '../lib/host-compat.js'
+import {
+  HOST_EVENTS, HOST_EVENT_CONTRACT, HOST_LOADER_SEAM, HOST_REMOTE_CONTRACT, HOST_PROVENANCE, HOST_SERVICES,
+} from '../lib/host-compat.js'
 // F7 单源：版本解析/比较只在 lib/host-capabilities.js 维护一处，本模块 re-export
 // compareVersions（既有消费方名字不变），禁止再写本地副本（双写会漂移）。
 import {
@@ -176,6 +178,17 @@ function libSources(pkgDir) {
   return out
 }
 
+/**
+ * 运行时入口源码（仅 lib/index.js）：dsh-agent 的锚必须与运行时实现同文件共现——
+ * lib/types/*.js 里的类型/声明副本不计数（复审 F1：只删 index.js 锚而保留
+ * lib/types/model-selection.js 副本时，扫全 lib 会假绿）。
+ */
+function runtimeEntrySources(pkgDir) {
+  const entry = join(pkgDir, 'lib', 'index.js')
+  if (!existsSync(entry)) return []
+  return [{ relFile: 'lib/index.js', text: readFileSync(entry, 'utf8') }]
+}
+
 /** 在包 lib 源码中查找锚串，返回首个命中 {relFile, line} 或 null。 */
 function findAnchor(sources, anchor) {
   for (const { relFile, text } of sources) {
@@ -248,38 +261,89 @@ async function probeSettingsFace(source) {
   return RESULT_PASS([...evidence, '接缝走本地回退（settingsNamespace 导出缺席——0.2.0 常态唯一路径，宿主内部 parseSettingsNamespace 已移除）'].join(' | '))
 }
 
-// ── 条目 2（S6）：事件名 ×5（T 级锚串，值取 HOST_EVENTS）────────────────────
+// ── 条目 2（S6）：事件名 ×5（基础 4 + 代次事件；T 级锚串，值取 HOST_EVENTS）──
+// 基础 4 事件恒断言：settingsUpdated / agentRequest / agentStatus / llmStream。
+// 第 5 个事件按 HOST_EVENT_CONTRACT 的半开窗口 [since, until) 代次化（MAINT-051）：
+//   · < 0.3.0-rc.4：agentRequestError（"agent/request-error"，legacy，until 0.3.0-rc.4）
+//   · >= 0.3.0-rc.4：agentRequestFinish（"agent/request-finish"，since 0.3.0-rc.4）
+// 窗口外事件不要求存在（旧代不要求 finish、新代不要求 request-error）。
+// 宿主版本取自目标树（dsh 元包优先，回退 dsh-agent-loop）——未知/不可解析版本
+// fail-closed（rawFail），不默认放过。
 // 锚串形态自带判别性包装：agent/request 用「尾引号+逗号」与 agent/request-error 区分
 // （后者是前者的超串——裸 includes 会在错误事件行假命中）。锚点出处 HOST_PROVENANCE S6 各行。
 // MAINT-042：+agent/status（dsh-agent-loop 两代都在：0.2.1-rc.2 L798 / 0.2.2-rc.1 L562）
 // ——status(running) 是原生 select 的合法窗口，事件改名 = 双路径同时失效，必须 T 级看护。
+// 扫描域 = 各包运行时入口 lib/index.js（runtimeEntrySources）：事件派发必须与运行时
+// 实现同文件；lib/typert.host.js 等元数据里的同名字符串不计数（复审 F6：0.2.1 与
+// 0.4.0 的 dsh-llm/lib/typert.host.js 也含 "llm/stream" 元数据，只删运行时 emit
+// 若仍扫全 lib 会假绿）。已核对两代各事件锚均在自己的 lib/index.js。
 const EVENT_ANCHORS = [
   { key: 'settingsUpdated', pkg: 'dsh-settings', wrap: (v) => `"${v}"` },
   { key: 'agentRequest', pkg: 'dsh-agent-loop', wrap: (v) => `"${v}",` },
-  { key: 'agentRequestError', pkg: 'dsh-agent-loop', wrap: (v) => `"${v}"` },
   { key: 'agentStatus', pkg: 'dsh-agent-loop', wrap: (v) => `"${v}"` },
   { key: 'llmStream', pkg: 'dsh-llm', wrap: (v) => `"${v}"` },
 ]
-// 锚点包的**去重**集合（5 锚 → 3 包）：全不可解析判定必须以包数为基。MAINT-031 项①
+// 锚点包的**去重**集合（基础锚 → 3 包）：全不可解析判定必须以包数为基。MAINT-031 项①
 // 修前比的是 EVENT_ANCHORS.length（4 锚）vs unresolvedPkgs（Set 去重 ≤3 包）——恒不可达，
 // 整树不可解析时落入 partial 分支文案「可解析包的锚点全部命中」误导排查方向。本集合
-// 由 EVENT_ANCHORS 派生（单一事实源）：改锚表即同步，不会二次漂移。
+// 由 EVENT_ANCHORS 派生（单一事实源）：改锚表即同步，不会二次漂移。代次事件
+// （agentRequestError/agentRequestFinish）同属 dsh-agent-loop，不新增包。
 const EVENT_ANCHOR_PKGS = [...new Set(EVENT_ANCHORS.map((anchor) => anchor.pkg))]
+
+/** 目标树的宿主版本：@deepseek-ai/dsh 元包优先，回退 dsh-agent-loop；不可解析返回 null。 */
+function hostVersionOf(source) {
+  for (const name of ['dsh', 'dsh-agent-loop']) {
+    const pkg = resolvePackage(source, name)
+    if (pkg !== null && typeof pkg.version === 'string' && parseVersion(pkg.version) !== null) return pkg.version
+  }
+  return null
+}
 
 function probeEventNames(source) {
   const cache = new Map()
   const rows = []
   const unresolvedPkgs = new Set()
   let failed = false
-  for (const { key, pkg, wrap } of EVENT_ANCHORS) {
-    const value = HOST_EVENTS[key]
-    const anchor = wrap(value)
+  const ensurePkg = (pkg) => {
     if (!cache.has(pkg)) {
       const resolved = requirePackage(source, pkg)
-      cache.set(pkg, resolved === null ? null : { resolved, sources: libSources(resolved.dir) })
+      cache.set(pkg, resolved === null ? null : { resolved, sources: runtimeEntrySources(resolved.dir) })
       if (resolved === null) unresolvedPkgs.add(pkg)
     }
-    const entry = cache.get(pkg)
+    return cache.get(pkg)
+  }
+  // 全不可解析 = 可解析包集合为空（unresolvedPkgs ⊆ EVENT_ANCHOR_PKGS，两者等势即无包可解析）。
+  // MAINT-031 项①：判定基必须是去重包数（EVENT_ANCHOR_PKGS），不得用锚数——否则本分支恒不可达，
+  // 整树不可解析时错报「可解析包的锚点全部命中」。先于版本判定执行（BM-3 树布局归因）。
+  for (const pkg of EVENT_ANCHOR_PKGS) ensurePkg(pkg)
+  if (unresolvedPkgs.size === EVENT_ANCHOR_PKGS.length) {
+    return { status: 'SKIP', skip: 'UNRESOLVED', skipReason: `${EVENT_ANCHOR_PKGS.join('/')} 均在目标树不可解析（BM-3：先确认树布局，不做契约判断）`, evidence: '' }
+  }
+  const version = hostVersionOf(source)
+  if (version === null) {
+    return rawFail(
+      `宿主版本不可解析（@deepseek-ai/dsh 与 dsh-agent-loop 均无有效 version；目标树 ${source.root}）——事件代次窗口判据 fail-closed，不默认放过`,
+      'S6 事件代次判据需要宿主版本（未知版本 fail-closed，不默认放过）：先确认树布局/包清单（dsh 元包或 dsh-agent-loop 的 package.json）；查 HOST_PROVENANCE S6 与 HOST_EVENT_CONTRACT 窗口',
+    )
+  }
+  const errorInWindow = methodInWindow(HOST_EVENT_CONTRACT.agentRequestError, version)
+  const finishInWindow = methodInWindow(HOST_EVENT_CONTRACT.agentRequestFinish, version)
+  let extra
+  if (errorInWindow === true) {
+    extra = { key: 'agentRequestError', pkg: 'dsh-agent-loop', wrap: (v) => `"${v}"` }
+  } else if (finishInWindow === true) {
+    extra = { key: 'agentRequestFinish', pkg: 'dsh-agent-loop', wrap: (v) => `"${v}"` }
+  } else {
+    return rawFail(
+      `宿主版本 ${version} 不在任何事件代次窗口内（agentRequestError since=${HOST_EVENT_CONTRACT.agentRequestError.since} until=${HOST_EVENT_CONTRACT.agentRequestError.until}；agentRequestFinish since=${HOST_EVENT_CONTRACT.agentRequestFinish.since}）——fail-closed`,
+      'S6 事件代次窗口未覆盖目标版本：查 HOST_EVENT_CONTRACT 与宿主 changelog（事件可能再次改名/新增代次）',
+    )
+  }
+  rows.push(`宿主 ${version}；代次事件 ${extra.key}("${HOST_EVENTS[extra.key]}") 在窗口内`)
+  for (const { key, pkg, wrap } of [...EVENT_ANCHORS, extra]) {
+    const value = HOST_EVENTS[key]
+    const anchor = wrap(value)
+    const entry = ensurePkg(pkg)
     if (entry === null) {
       rows.push(`${key}("${value}") SKIP-UNRESOLVED(${pkg} 不可解析)`)
       continue
@@ -292,14 +356,8 @@ function probeEventNames(source) {
       rows.push(`${key}("${value}") → ${entry.resolved.version} ${hit.relFile}:L${hit.line}`)
     }
   }
-  // 全不可解析 = 可解析包集合为空（unresolvedPkgs ⊆ EVENT_ANCHOR_PKGS，两者等势即无包可解析）。
-  // MAINT-031 项①：判定基必须是去重包数（EVENT_ANCHOR_PKGS），不得用锚数——否则本分支恒不可达，
-  // 整树不可解析时错报「可解析包的锚点全部命中」。
-  if (unresolvedPkgs.size === EVENT_ANCHOR_PKGS.length) {
-    return { status: 'SKIP', skip: 'UNRESOLVED', skipReason: `${EVENT_ANCHOR_PKGS.join('/')} 均在目标树不可解析（BM-3：先确认树布局，不做契约判断）`, evidence: rows.join(' ; ') }
-  }
   if (failed) {
-    return rawFail(rows.join(' ; '), '事件名漂移 = 钩子永不触发的静默失效（三次事故同型）——查 HOST_PROVENANCE S6 各行 anchor，在目标树全文搜索旧事件名变体，必要时查宿主 changelog')
+    return rawFail(rows.join(' ; '), '事件名漂移 = 钩子永不触发的静默失效（三次事故同型）——查 HOST_PROVENANCE S6 各行 anchor 与 HOST_EVENT_CONTRACT 窗口，在目标树全文搜索旧事件名变体，必要时查宿主 changelog')
   }
   if (unresolvedPkgs.size > 0) {
     return { status: 'SKIP', skip: 'UNRESOLVED', skipReason: `${[...unresolvedPkgs].join('/')} 在目标树不可解析——可解析包的锚点全部命中，但整体判定不完整（BM-3 树布局归因）`, evidence: rows.join(' ; ') }
@@ -528,16 +586,25 @@ function probeLlmEffortValidation(source) {
 }
 
 // ── 条目 6（S8）：agent/request effort 通道语义（T 级；MAINT-042 双代判别）────
-// 锚串出处：dsh-agent-loop lib/index.js。两代语义不同，判别器 = 守卫锚串在场与否：
+// 锚串出处：dsh-agent-loop lib/index.js（0.4.0-rc.1 起 payload schema 迁至
+// dsh-agent lib/index.js selectionSchema L136）。语义判别器 = 守卫锚串在场与否：
 //  · legacy 代（≤0.2.1-rc.2）：瀑布消费 payload.reasoningEffort（注入点锚
 //    `: { reasoningEffort },`，0.1.5-rc.2 L1136-1140）——本插件 legacy 注入路径前提；
-//  · native 代（0.2.2-rc.1+）：preStep 固化选择后瀑布只做等值守卫（L1000-1001
-//    `use agent.model.select() before step preparation`），注入即 throw——本插件
-//    必须走 agent.model.select() 原生面（lib/agent-selection.js，MAINT-042）。
-// 公共锚 = payload schema 字段（两代都在：0.1.5-rc.2 L1497 / 0.2.2-rc.1 L1315）；
-// 守卫与注入点双缺席 = 未知代次（双路径适用性都无法证明）→ FAIL/DRIFT。
+//  · native 代（0.2.2-rc.1+）：preStep 固化选择后瀑布只做等值守卫（0.2.2-rc.1
+//    L1000-1001 / 0.4.0-rc.1 L1031-1032 `use agent.model.select() before step
+//    preparation`），注入即 throw——本插件必须走 agent.model.select() 原生面
+//    （lib/agent-selection.js，MAINT-042）。
+// payload schema 锚（两代都在，位置代次化）：
+//  · 旧代：dsh-agent-loop `reasoningEffort: z.string().min(1)`（0.1.5-rc.2 L1497 /
+//    0.2.2-rc.1 L1315）；
+//  · 0.4.0-rc.1+：dsh-agent `reasoningEffort: z.string().min(1).transform(brandString).exactOptional()`
+//    （dsh-agent 运行时入口 lib/index.js L136；loop 不再持有 schema）。dsh-agent 的
+//    锚只认 lib/index.js——lib/types/*.js 的类型声明副本不算（复审 F1）。
+// schema 两处都没有 = payload 字段漂移；守卫与注入点双缺席 = 未知代次（双路径
+// 适用性都无法证明）→ FAIL/DRIFT。
 const AGENT_EFFORT_ANCHORS = {
   payloadField: 'reasoningEffort: z.string().min(1)',
+  agentPayloadField: 'reasoningEffort: z.string().min(1).transform(brandString).exactOptional()',
   legacyInjection: ': { reasoningEffort },',
   nativeGuard: 'use agent.model.select() before step preparation',
 }
@@ -546,38 +613,64 @@ function probeAgentRequestEffortField(source) {
   const pkg = requirePackage(source, 'dsh-agent-loop')
   if (pkg === null) return { status: 'SKIP', skip: 'UNRESOLVED', skipReason: 'dsh-agent-loop 在目标树不可解析（BM-3 树布局归因）' }
   const sources = libSources(pkg.dir)
-  const field = findAnchor(sources, AGENT_EFFORT_ANCHORS.payloadField)
-  if (field === null) {
-    return rawFail(`dsh-agent-loop@${pkg.version} ✗"${AGENT_EFFORT_ANCHORS.payloadField}"`, 'S8 payload 字段漂移 = 任何代次下 effort 通道都不可用（致命类）——查 HOST_PROVENANCE S8')
+  // schema 锚：旧锚在 loop 命中 OR 新锚在 dsh-agent 命中（dsh-agent 是可选包——
+  // baseline 树没有它，必须用 resolvePackage 而非 requirePackage，否则锁版基线 throw）。
+  const rows = []
+  let schema = null
+  const loopField = findAnchor(sources, AGENT_EFFORT_ANCHORS.payloadField)
+  if (loopField !== null) {
+    schema = { anchor: AGENT_EFFORT_ANCHORS.payloadField, where: `dsh-agent-loop@${pkg.version}`, ...loopField }
+  } else {
+    const agentPkg = resolvePackage(source, 'dsh-agent')
+    if (agentPkg !== null) {
+      const agentField = findAnchor(runtimeEntrySources(agentPkg.dir), AGENT_EFFORT_ANCHORS.agentPayloadField)
+      if (agentField !== null) {
+        schema = { anchor: AGENT_EFFORT_ANCHORS.agentPayloadField, where: `dsh-agent@${agentPkg.version}`, ...agentField }
+      }
+    }
   }
-  const rows = [`"${AGENT_EFFORT_ANCHORS.payloadField}" → ${field.relFile}:L${field.line}`]
+  if (schema === null) {
+    const agentPkg = resolvePackage(source, 'dsh-agent')
+    return rawFail(
+      `dsh-agent-loop@${pkg.version} ✗"${AGENT_EFFORT_ANCHORS.payloadField}"；dsh-agent${agentPkg === null ? ' 在目标树不可解析（新锚无从校验）' : `@${agentPkg.version} ✗"${AGENT_EFFORT_ANCHORS.agentPayloadField}"`}`,
+      'S8 payload 字段漂移 = 任何代次下 effort 通道都不可用（致命类）——查 HOST_PROVENANCE S8（旧锚 loop / 新锚 dsh-agent 两处）',
+    )
+  }
+  rows.push(`payload schema "${schema.anchor}" → ${schema.where} ${schema.relFile}:L${schema.line}`)
   const guard = findAnchor(sources, AGENT_EFFORT_ANCHORS.nativeGuard)
   if (guard !== null) {
-    rows.push(`native 代（守卫 → ${guard.relFile}:L${guard.line}）`)
+    rows.push(`native 代（守卫 → dsh-agent-loop@${pkg.version} ${guard.relFile}:L${guard.line}）`)
     return RESULT_PASS(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')}——瀑布只校验不改写，插件必须走 agent.model.select() 原生面（MAINT-042）`)
   }
   const legacy = findAnchor(sources, AGENT_EFFORT_ANCHORS.legacyInjection)
   if (legacy !== null) {
-    rows.push(`legacy 代（注入点 ": { reasoningEffort }," → ${legacy.relFile}:L${legacy.line}）`)
+    rows.push(`legacy 代（注入点 ": { reasoningEffort }," → dsh-agent-loop@${pkg.version} ${legacy.relFile}:L${legacy.line}）`)
     return RESULT_PASS(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')}——瀑布仍消费注入，legacy agent/request 路径有效`)
   }
   return rawFail(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')} ; ✗守卫锚与注入点锚均缺席`, 'S8 通道语义未知代次 = legacy 注入与 native select 双路径的适用性都无法证明——查 HOST_PROVENANCE S8/S12，人工复核目标版本变更')
 }
 
-// ── 条目 12（S12）：原生 effort 选择面（T 级；MAINT-042）────────────────────
-// 守护对象 = lib/agent-selection.js 依赖的三件事（锚点全在 dsh-agent-loop 内；
-// AgentModel 本体在 dsh-agent 包——非 devDeps 不可锚，由 HOST_PROVENANCE S12
-// 台账行人工实证 + 集成测试桩级守护）：
-//  ① agent/status 事件存在（两代都在：0.2.1-rc.2 L798 / 0.2.2-rc.1 L562）——
+// ── 条目 12（S12）：原生 effort 选择面（T 级；MAINT-042 / MAINT-051）────────
+// 守护对象 = lib/agent-selection.js 依赖的形状（代次化）：
+//  ① agent/status 事件存在（两代都在：0.2.1-rc.2 L798 / 0.4.0-rc.1 L597）——
 //     status(running) 是 select 的合法窗口；
-//  ② native 代：applyConfiguredRoute 调 agent.model.select(selection)（L1390）
-//     + preStep 读 this.model.current()（L671）；
-//  ③ native 代时序：agent/status 发射行号早于 model.current() 捕获行号
+//  ② native 代选择面：
+//     · 旧形状（0.2.2-rc.1 ~ 0.3.x）：dsh-agent-loop 内 agent.model.select(selection)；
+//     · 0.4.0-rc.1+：AgentModel 本体在 dsh-agent 运行时入口 lib/index.js
+//       （var AgentModel = class，select(selection) 同步 session.append("model/selection")）
+//       ——loop 不再有 agent.model.select(selection) 调用；三锚必须在 lib/index.js
+//       同文件共同命中才算成立（lib/types/*.js 副本不算，复审 F1）；
+//  ③ native 代时序：agent/status 发射行号早于 this.model.current() 捕获行号
 //     （同步 status 监听器合法 select 的前提；倒置 = status 路径失效 → drift）。
+// legacy 代（0.2.1-rc.2）：loop 无 select、无 AgentModel，且注入点锚命中 →
+// PASS legacy（仅依赖 ①）。dsh-agent 是可选包（baseline 没有），用 resolvePackage。
 const NATIVE_SELECTION_ANCHORS = {
   statusEvent: '"agent/status"',
   capture: 'this.model.current()',
   select: 'agent.model.select(selection)',
+  agentModelClass: 'var AgentModel = class',
+  agentSelect: 'select(selection)',
+  agentSelectionAppend: 'session.append("model/selection"',
 }
 
 function probeAgentNativeSelection(source) {
@@ -588,20 +681,51 @@ function probeAgentNativeSelection(source) {
   if (status === null) {
     return rawFail(`dsh-agent-loop@${pkg.version} ✗${NATIVE_SELECTION_ANCHORS.statusEvent}`, 'S12 agent/status 事件缺席 = status(running) select 窗口不存在（两代都该在）——MAINT-042 原生与 legacy 双路径同时失去触发时机')
   }
-  const rows = [`${NATIVE_SELECTION_ANCHORS.statusEvent} → ${status.relFile}:L${status.line}`]
-  const native = findAnchor(sources, NATIVE_SELECTION_ANCHORS.select)
-  if (native === null) {
-    if (findAnchor(sources, AGENT_EFFORT_ANCHORS.legacyInjection) !== null) {
+  const rows = [`${NATIVE_SELECTION_ANCHORS.statusEvent} → dsh-agent-loop@${pkg.version} ${status.relFile}:L${status.line}`]
+  // ② 选择面形状：旧 loop select 优先（0.2.2/0.3 旧形状）；否则 legacy 注入点
+  //（0.2.1 仅此路径，dsh-agent 是否存在都不影响）；否则新代 dsh-agent AgentModel。
+  let selectShape = null
+  const nativeInLoop = findAnchor(sources, NATIVE_SELECTION_ANCHORS.select)
+  if (nativeInLoop !== null) {
+    selectShape = 'loop'
+    rows.push(`"${NATIVE_SELECTION_ANCHORS.select}" → dsh-agent-loop@${pkg.version} ${nativeInLoop.relFile}:L${nativeInLoop.line}`)
+  } else {
+    const legacy = findAnchor(sources, AGENT_EFFORT_ANCHORS.legacyInjection)
+    if (legacy !== null) {
+      rows.push(`legacy 代（注入点 ": { reasoningEffort }," → dsh-agent-loop@${pkg.version} ${legacy.relFile}:L${legacy.line}）`)
       return RESULT_PASS(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')}——legacy 代（无 AgentModel 面），仅依赖 ①（事件锚）`)
     }
-    return rawFail(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')} ; ✗"${NATIVE_SELECTION_ANCHORS.select}" 且注入点锚亦缺席`, 'S12 选择面缺席且 legacy 注入点也不在——两代形状都不匹配，人工复核（与条目 6 未知代次同源）')
+    const agentPkg = resolvePackage(source, 'dsh-agent')
+    if (agentPkg === null) {
+      rows.push(`dsh-agent 在目标树不可解析；dsh-agent-loop 无 "${NATIVE_SELECTION_ANCHORS.select}"——选择面不可判别`)
+    } else {
+      const agentSources = runtimeEntrySources(agentPkg.dir)
+      const classHit = findAnchor(agentSources, NATIVE_SELECTION_ANCHORS.agentModelClass)
+      const selectHit = findAnchor(agentSources, NATIVE_SELECTION_ANCHORS.agentSelect)
+      const appendHit = findAnchor(agentSources, NATIVE_SELECTION_ANCHORS.agentSelectionAppend)
+      if (classHit !== null && selectHit !== null && appendHit !== null) {
+        selectShape = 'agent'
+        rows.push(`"${NATIVE_SELECTION_ANCHORS.agentModelClass}" → dsh-agent@${agentPkg.version} ${classHit.relFile}:L${classHit.line}`)
+        rows.push(`"${NATIVE_SELECTION_ANCHORS.agentSelect}" → dsh-agent@${agentPkg.version} ${selectHit.relFile}:L${selectHit.line}`)
+        rows.push(`"${NATIVE_SELECTION_ANCHORS.agentSelectionAppend}" → dsh-agent@${agentPkg.version} ${appendHit.relFile}:L${appendHit.line}`)
+      } else {
+        const missing = [
+          classHit === null ? NATIVE_SELECTION_ANCHORS.agentModelClass : null,
+          selectHit === null ? NATIVE_SELECTION_ANCHORS.agentSelect : null,
+          appendHit === null ? NATIVE_SELECTION_ANCHORS.agentSelectionAppend : null,
+        ].filter((anchor) => anchor !== null)
+        rows.push(`dsh-agent@${agentPkg.version} AgentModel 锚缺失：${missing.map((anchor) => `✗"${anchor}"`).join(' / ')}`)
+      }
+    }
   }
-  rows.push(`"${NATIVE_SELECTION_ANCHORS.select}" → ${native.relFile}:L${native.line}`)
+  if (selectShape === null) {
+    return rawFail(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')} ; ✗"${NATIVE_SELECTION_ANCHORS.select}"、dsh-agent AgentModel 锚均不成立，且 legacy 注入点锚亦缺席`, 'S12 选择面缺席且 legacy 注入点也不在——两代形状都不匹配，人工复核 HOST_PROVENANCE S12（旧代 loop select / 新代 dsh-agent AgentModel）')
+  }
   const capture = findAnchor(sources, NATIVE_SELECTION_ANCHORS.capture)
   if (capture === null) {
     return rawFail(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')} ; ✗"${NATIVE_SELECTION_ANCHORS.capture}"`, 'S12 preStep 选择捕获锚缺席——native 面形状与实证不符，人工复核 HOST_PROVENANCE S12')
   }
-  rows.push(`"${NATIVE_SELECTION_ANCHORS.capture}" → ${capture.relFile}:L${capture.line}`)
+  rows.push(`"${NATIVE_SELECTION_ANCHORS.capture}" → dsh-agent-loop@${pkg.version} ${capture.relFile}:L${capture.line}`)
   // 时序校验是启发式绊线（DRIFT 级人工复核入口），非严格执行证明：仅当两锚
   // 同文件时行号才可比——跨文件重构时显式说明校验失效（不静默放过），同文件
   // 方法定义顺序重排可能假 FAIL，均交由 doctor 的 DRIFT 复核 SOP 处置。
@@ -612,7 +736,8 @@ function probeAgentNativeSelection(source) {
   if (capture.line < status.line) {
     return rawFail(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')} ; 时序倒置（status L${status.line} 晚于捕获 L${capture.line}）`, 'S12 status(running) 晚于 model.current() 捕获 = 同步 select 窗口关闭——lib/agent-selection.js 的 status 路径失效，需改挂更早事件（agent/created 或 setup）')
   }
-  return RESULT_PASS(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')}——native 代：status 发射早于选择捕获，select 窗口成立`)
+  const shapeLabel = selectShape === 'loop' ? 'native 代（loop select）' : 'native 代（dsh-agent AgentModel）'
+  return RESULT_PASS(`dsh-agent-loop@${pkg.version} ${rows.join(' ; ')}——${shapeLabel}：status 发射早于选择捕获，select 窗口成立`)
 }
 
 // ── 条目 7（S1）：schemastery 使用面（B 级 import 探测）─────────────────────
@@ -858,22 +983,88 @@ function probeLoaderSeam(source) {
   return RESULT_PASS(rows.join(' ; '))
 }
 
-// ── 探针注册表（§4.2 十三条——顺序即条目号）────────────────────────────────
+// ── 条目 14（S4）：静态注入服务键可满足性（T 级；MAINT-051）─────────────────
+// 背景：0.4.0-alpha.2 起 cordis 官方服务迁入 std 命名空间（timer → std:timer，
+// ctx.timer 移除）；旧 `timer` 静态注入会让插件在 0.4.0 上完全不激活，而原有
+// 13 条探针无一覆盖静态 inject 键。判据 = HOST_SERVICES.serverInject 的每个键
+// 都能在目标宿主找到真实 Service 提供者锚（表驱动）；未知键（含未来误加回的
+// timer/std:timer）没有已知提供者锚 → FAIL（静态注入不可满足 = 插件不激活）。
+// 已知服务表是探针自有知识（锚串形态），键清单单源取 HOST_SERVICES.serverInject。
+const SERVER_INJECT_ANCHORS = Object.freeze({
+  llm: Object.freeze({ pkg: 'dsh-llm', anchor: 'super(ctx, "llm")' }),
+})
+
+/**
+ * 静态注入键可满足性判据（导出供判别测试直接驱动——keys 参数化使「源码误加
+ * timer」的变异可在不篡改冻结常量 HOST_SERVICES 的前提下验证）。生产调用方 =
+ * 探针 #14（keys = HOST_SERVICES.serverInject）。
+ * 返回 raw 结果形状（makeResult 包装前）：PASS / FAIL / SKIP-UNRESOLVED。
+ */
+export function checkServerInjectKeys(keys, source) {
+  const rows = []
+  let failed = false
+  const unresolvedKeys = []
+  const seen = new Set()
+  for (const key of keys) {
+    if (seen.has(key)) continue
+    seen.add(key)
+    const spec = SERVER_INJECT_ANCHORS[key]
+    if (spec === undefined) {
+      failed = true
+      rows.push(`${key} ✗无已知服务提供者锚，静态注入会阻止插件激活`)
+      continue
+    }
+    const pkg = resolvePackage(source, spec.pkg)
+    if (pkg === null) {
+      unresolvedKeys.push(`${key}（${spec.pkg}）`)
+      rows.push(`${key}（${spec.pkg}）SKIP-UNRESOLVED（包在目标树不可解析）`)
+      continue
+    }
+    const hit = findAnchor(libSources(pkg.dir), spec.anchor)
+    if (hit === null) {
+      failed = true
+      rows.push(`${key} ✗"${spec.anchor}" 未命中（${spec.pkg}@${pkg.version}）`)
+    } else {
+      rows.push(`${key} ✓ "${spec.anchor}" → ${spec.pkg}@${pkg.version} ${hit.relFile}:L${hit.line}`)
+    }
+  }
+  if (failed) {
+    return rawFail(
+      rows.join(' ; '),
+      'S4 静态注入键不可满足 = 插件在目标宿主不激活（0.4.0 timer/std:timer 事故同型）——HOST_SERVICES.serverInject 只允许目标宿主真实提供的服务键；查 HOST_PROVENANCE S4 与宿主服务注册面',
+    )
+  }
+  if (unresolvedKeys.length > 0) {
+    return {
+      status: 'SKIP', skip: 'UNRESOLVED',
+      skipReason: `${unresolvedKeys.join('/')} 在目标树不可解析——无法验证静态注入服务键（BM-3 树布局归因）`,
+      evidence: rows.join(' ; '),
+    }
+  }
+  return RESULT_PASS(`HOST_SERVICES.serverInject = [${[...seen].join(', ')}]：${rows.join(' ; ') || '（空——无静态注入依赖）'}`)
+}
+
+function probeStaticInjectServices(source) {
+  return checkServerInjectKeys(HOST_SERVICES.serverInject, source)
+}
+
+// ── 探针注册表（§4.2 十四条——顺序即条目号）────────────────────────────────
 // requiresHostTree：条目 8/9/11 为自有工件探针（无源依赖，测试与 doctor 恒跑）。
 export const PROBES = [
   { id: 1, touchpoint: 'S2/S3 dsh-settings 导出面（0.2.0 SettingsForms）+ settingsNamespace 接缝（本地回退=常态）', level: 'B+T', requiresHostTree: true, run: probeSettingsFace },
-  { id: 2, touchpoint: 'S6 事件名 ×5（settings/document-updated · agent/request · agent/request-error · agent/status · llm/stream）', level: 'T', requiresHostTree: true, run: probeEventNames },
+  { id: 2, touchpoint: 'S6 事件名 ×5（基础 4：settings/document-updated · agent/request · agent/status · llm/stream + 代次事件 agent/request-finish | agent/request-error(legacy)）', level: 'T', requiresHostTree: true, run: probeEventNames },
   { id: 3, touchpoint: 'S10 webServer.register({kind:"exact",path,handler})', level: 'T', requiresHostTree: true, run: probeWebServerRegister },
   { id: 4, touchpoint: 'C4/C8 api-remotes 消费方法集 ⊆ 宿主方法集 + 元数表 === HOST_REMOTE_CONTRACT.methods（含代次窗口 since/until 与模型目录双绑定）', level: 'B', requiresHostTree: true, run: probeApiRemotesRpc },
   { id: 5, touchpoint: 'S9 dsh-llm resolveCallWithInfo effort 校验结构', level: 'T', requiresHostTree: true, run: probeLlmEffortValidation },
-  { id: 6, touchpoint: 'S8 agent/request effort 通道语义（payload 字段 + 守卫/注入点双代判别）', level: 'T', requiresHostTree: true, run: probeAgentRequestEffortField },
+  { id: 6, touchpoint: 'S8 agent/request effort 通道语义（payload 字段 loop|dsh-agent + 守卫/注入点双代判别）', level: 'T', requiresHostTree: true, run: probeAgentRequestEffortField },
   { id: 7, touchpoint: 'S1 schemastery 默认导出 + 使用面', level: 'B', requiresHostTree: true, run: probeSchemastery },
   { id: 8, touchpoint: 'C1 客户端 bundle 形态（require 集 === [react] + 镜像标记段）', level: 'T', requiresHostTree: false, run: probeClientBundleForm },
   { id: 9, touchpoint: 'C2/C4 镜像单源一致性（client 镜像段 === HOST_REMOTE_CONTRACT）', level: 'B', requiresHostTree: false, run: probeMirrorSingleSource },
   { id: 10, touchpoint: 'C6 dsh.client.inject 声明存在性（白名单基线/活树解析）', level: 'T', requiresHostTree: true, run: probeClientInjectDeclaration },
   { id: 11, touchpoint: 'C3 适配层 fail-loud（命名空间剥离 → 结构化错误）', level: 'B', requiresHostTree: false, run: probeFailLoud },
-  { id: 12, touchpoint: 'S12 原生 effort 选择面（agent/status 时机 + model.select/current）', level: 'T', requiresHostTree: true, run: probeAgentNativeSelection },
+  { id: 12, touchpoint: 'S12 原生 effort 选择面（agent/status 时机 + loop select | dsh-agent AgentModel.select/current）', level: 'T', requiresHostTree: true, run: probeAgentNativeSelection },
   { id: 13, touchpoint: 'S13 加载器解析接缝（installAnchor → createRuntimeResolution 双作用域 → PluginPackages 接线 → 裸包名 internal.import 委托）', level: 'T', requiresHostTree: true, run: probeLoaderSeam },
+  { id: 14, touchpoint: 'S4 静态注入服务键可满足（HOST_SERVICES.serverInject）', level: 'T', requiresHostTree: true, run: probeStaticInjectServices },
 ]
 
 /**

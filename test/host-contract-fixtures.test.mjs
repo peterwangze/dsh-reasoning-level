@@ -1,17 +1,18 @@
 /**
- * FEAT-010 双代契约夹具测试（test/fixtures/host/*.json，设计 docs/host-compat/design-0.12.0.md
+ * FEAT-010 三代契约夹具测试（test/fixtures/host/*.json，设计 docs/host-compat/design-0.12.0.md
  * §4.3/§6；生成器 scripts/host-contract-snapshot.mjs）。
  *
- * 两代夹具 = 宿主 remote 描述符面的离线快照（不含 asar，不执行宿主 bundle）：
+ * 三代夹具 = 宿主 remote 描述符面的离线快照（不含 asar，不执行宿主 bundle）：
  *   0.2.1-rc.2 —— devDeps 锁版基线（@deepseek-ai/dsh-api-remotes 描述符 135 张）；
- *   0.3.0-rc.2 —— 桌面 asar 解包缓存树（描述符 170 张）。
+ *   0.3.0-rc.2 —— 桌面 asar 解包缓存树（描述符 170 张）；
+ *   0.4.0-rc.1 —— 0.4.0-rc.1 桌面 asar 解包树（描述符 175 张；MAINT-051 兼容面）。
  *
  * 核心判据（夹具与契约窗口互证）：对夹具宿主版本，把能力注册表每条绑定的
  * `methods.<domain>.<method>` 映射成描述符方法名（点号 → 斜杠），断言
  * **窗口内必须存在、窗口外必须不存在**——若某人改窗口却没换夹具（或反之），
- * 本测试红。0.2.1 断言 session/modelCatalog 在、models/catalog 不在；0.3.0 反之。
+ * 本测试红。0.2.1 断言 session/modelCatalog 在、models/catalog 不在；0.3.0/0.4.0 反之。
  *
- * 零环境依赖：只读仓库内两个夹具 JSON 与 lib 模块；不读 DSH_ASAR/DSH_HOST_TREE、
+ * 零环境依赖：只读仓库内三个夹具 JSON 与 lib 模块；不读 DSH_ASAR/DSH_HOST_TREE、
  * 不跑 asar 提取、无条件 skip（CI 恒跑恒断言）。
  */
 import { test } from 'node:test'
@@ -29,7 +30,7 @@ const SESSION_CONTROLLER = '@deepseek-ai/dsh-api-session-controller'
 const SETTINGS_CONTROLLER = '@deepseek-ai/dsh-api-settings-controller'
 const DESCRIPTOR_ID_PATTERN = /^@deepseek-ai\/[a-z0-9-]+#[A-Za-z][A-Za-z0-9_-]*\/[A-Za-z][A-Za-z0-9_-]*$/
 
-/** 两代夹具的判别期望（present/absent 为完整描述符 id，出处 HOST_PROVENANCE C4/C8）。 */
+/** 三代夹具的判别期望（present/absent 为完整描述符 id，出处 HOST_PROVENANCE C4/C8）。 */
 const FIXTURES = Object.freeze([
   {
     file: '0.2.1-rc.2.json',
@@ -45,6 +46,13 @@ const FIXTURES = Object.freeze([
     absent: `${SESSION_CONTROLLER}#session/modelCatalog`,
     expectedBinding: 'methods.models.catalog',
   },
+  {
+    file: '0.4.0-rc.1.json',
+    version: '0.4.0-rc.1',
+    present: `${SETTINGS_CONTROLLER}#models/catalog`,
+    absent: `${SESSION_CONTROLLER}#session/modelCatalog`,
+    expectedBinding: 'methods.models.catalog',
+  },
 ])
 
 const snapshots = FIXTURES.map((fixture) => ({
@@ -56,7 +64,7 @@ const snapshots = FIXTURES.map((fixture) => ({
 const descriptorsOf = (snapshot) => snapshot.packages[REMOTES].descriptors
 
 // ── 夹具自身合法性 ──────────────────────────────────────────────────────────
-test('(FEAT-010) 夹具目录恰为两代（0.2.1-rc.2 / 0.3.0-rc.2）——BM-2：双代覆盖不可缺', () => {
+test('(FEAT-010) 夹具目录恰为三代（0.2.1-rc.2 / 0.3.0-rc.2 / 0.4.0-rc.1）——BM-2：代次覆盖不可缺', () => {
   assert.deepEqual(
     readdirSync(fixtureDir).sort(),
     FIXTURES.map((fixture) => fixture.file).sort(),
@@ -85,15 +93,15 @@ test('(FEAT-010) 夹具 schema 合法：schema/generatedBy/host 与文件名一�
       assert.equal(new Set(entry.descriptors).size, entry.descriptors.length, `${name} 描述符 id 必须唯一`)
     }
 
-    // 描述符面本身的地板：remote 包必须是 100+ 张（0.2.1=135 / 0.3.0=170 实证；
-    // 数量塌陷 = 提取器或 bundle 形态漂移，夹具不可信）
+    // 描述符面本身的地板：remote 包必须是 100+ 张（0.2.1=135 / 0.3.0=170 /
+    // 0.4.0=175 实证；数量塌陷 = 提取器或 bundle 形态漂移，夹具不可信）
     const descriptors = descriptorsOf(snapshot)
     assert.ok(descriptors.length > 100, `${fixture.file} 的 dsh-api-remotes 描述符数 ${descriptors.length} 低于地板 100`)
   }
 })
 
-// ── 关键两代判别（lead 验收要求：grep 级断言进测试）──────────────────────────
-test('(FEAT-010) 夹具判别：0.2.1 含 session/modelCatalog 不含 models/catalog；0.3.0 反之', () => {
+// ── 关键三代判别（lead 验收要求：grep 级断言进测试）──────────────────────────
+test('(FEAT-010) 夹具判别：0.2.1 含 session/modelCatalog 不含 models/catalog；0.3.0/0.4.0 反之', () => {
   for (const { fixture, snapshot } of snapshots) {
     const descriptors = descriptorsOf(snapshot)
     const presentHits = descriptors.filter((descriptor) => descriptor === fixture.present)
@@ -142,14 +150,14 @@ test('(FEAT-010) 夹具与契约窗口互证：能力绑定的窗口内描述符
   }
 })
 
-test('(FEAT-010) 代次绑定选择与夹具一致：0.2.1 → session.modelCatalog（legacy）；0.3.0 → models.catalog', () => {
+test('(FEAT-010) 代次绑定选择与夹具一致：0.2.1 → session.modelCatalog（legacy）；0.3.0/0.4.0 → models.catalog', () => {
   for (const { fixture, snapshot } of snapshots) {
     const matrix = capabilityMatrix(snapshot.host)
     const row = matrix.rows.find((candidate) => candidate.id === 'modelCatalog')
     assert.equal(row.status, 'ok', `${fixture.file}：模型目录能力必须命中断言窗口内的绑定`)
     assert.equal(row.binding.ref, fixture.expectedBinding, `${fixture.file}：模型目录首选绑定选择错误`)
-    assert.equal(row.legacy, fixture.version.startsWith('0.2.'), `${fixture.file}：legacy 标记必须与代次一致（0.2.x legacy / 0.3.0 新面）`)
-    assert.deepEqual(matrix.requiredAbsent, [], `${fixture.file}：两代已验证宿主上 required 能力不得窗口外`)
+    assert.equal(row.legacy, fixture.version.startsWith('0.2.'), `${fixture.file}：legacy 标记必须与代次一致（0.2.x legacy / 0.3.0+ 新面）`)
+    assert.deepEqual(matrix.requiredAbsent, [], `${fixture.file}：三代已验证宿主上 required 能力不得窗口外`)
   }
 })
 

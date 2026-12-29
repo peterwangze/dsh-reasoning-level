@@ -209,7 +209,7 @@ export async function resolveTargetTree(cliTree, options = {}) {
 /**
  * 能力矩阵的宿主版本：树代际 @deepseek-ai/dsh 优先；0.2.x devDeps 树无该元包，
  * 回退契约关键包 @deepseek-ai/dsh-api-remotes 版本。与
- * scripts/host-contract-snapshot.mjs 的 host 字段同规则——doctor 与双代夹具对
+ * scripts/host-contract-snapshot.mjs 的 host 字段同规则——doctor 与三代夹具对
  * 同一棵树必须得出同代次，否则能力矩阵与描述符快照会互相矛盾。
  */
 export function capabilityHostVersion(root, generation) {
@@ -436,7 +436,7 @@ async function main() {
   push(`分级：${grading === 'baseline' ? 'baseline——目标树即 devDeps 锁版基线，T 级失败 = FAIL（锁版不该漂）' : 'live——T 级失败 = DRIFT（BM-2 防误报，等待人工语义复核）'}`)
   push('')
 
-  // ── 逐触点表（§4.2 十三条，探针与判别测试共用）──────────────────────────────
+  // ── 逐触点表（§4.2 十四条，探针与判别测试共用）──────────────────────────────
   // MAINT-030/F-3：baseline 分级的 fail-closed throw（包缺席/版本失配，探针模块
   // requirePackage 抛出）在此结构化承接——替代原始栈迹崩溃 exit 1。载荷自带
   // 版本失配值（已安装 vs devDeps 锁版）与处置命令提示（ci.yml 同款 npm ci）。
