@@ -88,13 +88,24 @@ test('(guard-2) llm.stream 非函数 → 同一自禁用路径（llm 面纳入�
 })
 
 // ── B. 旧宿主（entry 永不出现）→ boot 重试耗尽 fail-loud ────────────────────
-test('(guard-3) describe 永无 llm-reasoning 描述符（0.1.x 形态）→ 重试耗尽自禁用 + health 降级', async () => {
-  // timeoutImpl 同步驱动重试链：boot → 5 次重试 → 耗尽降级（不抛出）
-  const { ctx, state } = makeCtx({ settingsImpl: legacyHostSettings(), timeoutImpl: (fn) => fn() })
-  await mount(ctx)
-  const { payload } = await callRoute(state, STATS)
-  assert.equal(payload.contractHealth.ok, false)
-  assert.ok(payload.contractHealth.missing.some((m) => m.includes('llm-reasoning')))
+test('(guard-3) describe 永无 llm-reasoning 描述符（0.1.x 形态）→ 无 timer 服务下 1s×5 重试耗尽自禁用 + health 降级', async (t) => {
+  // MAINT-051：插件不再调用 ctx.timeout（0.4.0-alpha.2 起 timer 服务键迁至
+  // std:timer）。用 node:test mock timers 驱动普通 setTimeout：5 次 1s 重试。
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const { ctx, state } = makeCtx({ settingsImpl: legacyHostSettings(), withoutTimeout: true })
+    await mount(ctx)
+    assert.equal(ctx.timeout, undefined, '前置：宿主无 ctx.timeout 表面（timer 服务已移除）')
+    for (let i = 0; i < 4; i += 1) t.mock.timers.tick(1000)
+    const beforeExhaustion = (await callRoute(state, STATS)).payload.contractHealth
+    assert.equal(beforeExhaustion.ok, true, '4s 时仍在前 4 次重试窗口内（尚未耗尽）')
+    t.mock.timers.tick(1000)
+    const { payload } = await callRoute(state, STATS)
+    assert.equal(payload.contractHealth.ok, false)
+    assert.ok(payload.contractHealth.missing.some((m) => m.includes('llm-reasoning')))
+  } finally {
+    t.mock.timers.reset()
+  }
 })
 
 // ── C. settings 服务缺席（可选注入不触发）→ 端点仍活 + health 如实降级 ──────
@@ -106,11 +117,14 @@ test('(guard-4) 极简 profile 无 settings 服务 → stats 端点仍响应 + c
   assert.ok(payload.contractHealth.missing.some((m) => m.includes('settings service')))
 })
 
-// ── D. 正常路径 + 静态/可选注入声明（MAINT-036 解耦面）───────────────────────
-test('(guard-5) 正常路径 contractHealth.ok=true；静态 inject = [llm, timer]（settings 可选化）', async () => {
+// ── D. 正常路径 + 静态/可选注入声明（MAINT-036 解耦面 + MAINT-051 timer 移除）──
+test('(guard-5) 正常路径 contractHealth.ok=true；静态 inject = [llm]（无 timer/std:timer；settings 可选化）', async () => {
   const mod = await loadPlugin()
-  assert.deepEqual(mod.inject, ['llm', 'timer'])
-  assert.deepEqual([...hostCompat.HOST_SERVICES.serverInject], ['llm', 'timer'])
+  assert.deepEqual(mod.inject, ['llm'])
+  assert.deepEqual([...hostCompat.HOST_SERVICES.serverInject], ['llm'])
+  assert.equal(Object.isFrozen(hostCompat.HOST_SERVICES.serverInject), true, 'serverInject 必须是冻结数组（防运行时改写注入面）')
+  assert.equal(mod.inject.includes('timer'), false, '静态注入不得再含旧 timer 键（0.4.0-alpha.2 起该键不再激活）')
+  assert.equal(mod.inject.includes('std:timer'), false, '也不得注入 std:timer（≤0.3.x 旧宿主无此服务键，会阻断加载）')
   assert.deepEqual([...hostCompat.HOST_SERVICES.optionalInject], ['settings'])
   assert.deepEqual([...hostCompat.HOST_SERVICES.webServerInject], ['webServer'])
   const { ctx, state } = makeCtx()

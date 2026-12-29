@@ -7,9 +7,11 @@
  * 捕获 + logger/effect/on/timeout/inject 空实现）调用真实 apply，再向捕获的
  * 处理器投递模拟 req/res（EventEmitter + 捕获 writeHead/end），与真实运行
  * 完全同一执行路径（parseProbeInput -> probeModelLevels -> probeLevelOnce ->
- * llm.stream 等）。ctx.on 记录事件处理器（agent/request、agent/request-error、
- * llm/stream、settings/document-updated + 历史 settings/updated 候选），测试
- * 可驱动真实钩子路径（MAINT-013 自愈黑名单仅内存态验证）。
+ * llm.stream 等）。ctx.on 记录事件处理器（agent/request、agent/request-error
+ * legacy、agent/request-finish、llm/stream、settings/document-updated + 历史
+ * settings/updated 候选），测试可驱动真实钩子路径（MAINT-013 自愈黑名单仅
+ * 内存态验证）。ctx.effect 记录返回的 disposer（state.effects），测试可显式
+ * dispose 以验证清理语义（MAINT-051 boot 重试定时器）。
  *
  * MAINT-017 增强：settings.replace 更新 state.piAiSection 以支持临时声明
  * 机制的校验语义模拟；validatingStream 辅助函数提供符合真实 DSH 校验行为的
@@ -118,6 +120,7 @@ export function makeCtx(options = {}) {
     logs: [],            // { level, args }：logger 面（apply 次数/错误观测）
     eventHandlerErrors: [], // emitSettingsEvents 时 handler 同步抛出的错误
     settings: undefined, // 设置桩本体（live-apply 用例经真实写 API 驱动 handler）
+    effects: [],         // { label, dispose }：ctx.effect 登记的清理器（MAINT-051 显式 dispose 用）
   }
   const revisions = new Map([['llm-pi-ai', 0], ['llm-reasoning', 0], ['llm-deepseek', 0], ['llm-deepseek-account', 0], ['agent-default-model', 0]])
   const bump = (ns) => revisions.set(ns, (revisions.get(ns) ?? 0) + 1)
@@ -186,33 +189,43 @@ export function makeCtx(options = {}) {
       if (guard !== undefined) return Promise.reject(guard)
       const nestedOnce = takeHmrNestedOnce()
       if (nestedOnce !== undefined) return Promise.reject(nestedOnce)
-      state.mutateCalls.push({ ns, ops })
-      state.events.push('mutate:' + ns)
-      bump(ns)
-      // MAINT-041：DeepSeek 系设置节的 reasoningEffort 写要反映到 state，后续 describe
-      // 才读得到最新值（插件的幂等判定 `section.reasoningEffort !== level` 依赖它）。
-      const target = ns === 'llm-deepseek' ? 'deepseekSection' : (ns === 'llm-deepseek-account' ? 'deepseekAccountSection' : undefined)
-      if (target !== undefined && state[target] !== undefined && Array.isArray(ops)) {
-        for (const op of ops) {
-          if (op === null || typeof op !== 'object' || !Array.isArray(op.path) || op.path.length !== 1 || op.path[0] !== 'reasoningEffort') continue
-          if (op.op === 'set') state[target] = { ...state[target], reasoningEffort: op.value }
-          else if (op.op === 'unset') { const next = { ...state[target] }; delete next.reasoningEffort; state[target] = next }
+      const apply = () => {
+        state.mutateCalls.push({ ns, ops })
+        state.events.push('mutate:' + ns)
+        bump(ns)
+        // MAINT-041：DeepSeek 系设置节的 reasoningEffort 写要反映到 state，后续 describe
+        // 才读得到最新值（插件的幂等判定 `section.reasoningEffort !== level` 依赖它）。
+        const target = ns === 'llm-deepseek' ? 'deepseekSection' : (ns === 'llm-deepseek-account' ? 'deepseekAccountSection' : undefined)
+        if (target !== undefined && state[target] !== undefined && Array.isArray(ops)) {
+          for (const op of ops) {
+            if (op === null || typeof op !== 'object' || !Array.isArray(op.path) || op.path.length !== 1 || op.path[0] !== 'reasoningEffort') continue
+            if (op.op === 'set') state[target] = { ...state[target], reasoningEffort: op.value }
+            else if (op.op === 'unset') { const next = { ...state[target] }; delete next.reasoningEffort; state[target] = next }
+          }
         }
-      }
-      // 所有权台账（applied）写也要落到 nsConfig：插件的台账是 read-modify-write，
-      // 若桩只记调用不回写，第二次写永远从 {} 起步（删除分支恒 changed=false），
-      // 「还原后清除所有权」这类语义就测不出来。
-      if (ns === 'llm-reasoning' && Array.isArray(ops)) {
-        for (const op of ops) {
-          if (op === null || typeof op !== 'object' || !Array.isArray(op.path) || op.path.length !== 1) continue
-          // FEAT-007：能力写回台账 appliedInputs 同样是持久面 read-modify-write
-          // （写入后登记 / 撤销后清除），必须回写 nsConfig 才可判别。
-          if (op.path[0] !== 'applied' && op.path[0] !== 'appliedInputs') continue
-          if (op.op === 'set') state.nsConfig = { ...state.nsConfig, [op.path[0]]: clone(op.value) }
+        // 所有权台账（applied）写也要落到 nsConfig：插件的台账是 read-modify-write，
+        // 若桩只记调用不回写，第二次写永远从 {} 起步（删除分支恒 changed=false），
+        // 「还原后清除所有权」这类语义就测不出来。
+        if (ns === 'llm-reasoning' && Array.isArray(ops)) {
+          for (const op of ops) {
+            if (op === null || typeof op !== 'object' || !Array.isArray(op.path) || op.path.length !== 1) continue
+            // FEAT-007：能力写回台账 appliedInputs 同样是持久面 read-modify-write
+            // （写入后登记 / 撤销后清除），必须回写 nsConfig 才可判别。
+            if (op.path[0] !== 'applied' && op.path[0] !== 'appliedInputs') continue
+            if (op.op === 'set') state.nsConfig = { ...state.nsConfig, [op.path[0]]: clone(op.value) }
+          }
         }
+        emitSettingsUpdated(ns)
+        return Promise.resolve()
       }
-      emitSettingsUpdated(ns)
-      return Promise.resolve()
+      // MAINT-051 F1：可选写前异步门闩（mutateGate）——用例可把某次 mutate 挂起，
+      // 验证 dispose 后在途 applyLevel 晚到落定时不再排程/重试。缺省路径保持同步记录。
+      if (typeof options.mutateGate === 'function') {
+        return Promise.resolve()
+          .then(() => options.mutateGate({ ns, ops }))
+          .then(apply)
+      }
+      return apply()
     },
     replace(ns, value) {
       const guard = writeGuardError({ kind: 'replace', ns, value })
@@ -263,8 +276,9 @@ export function makeCtx(options = {}) {
     ...(options.listModels !== undefined ? { listModels: options.listModels } : {}),
   }
   // MAINT-036：settingsImpl 允许整体替换设置桩（契约自检负相——缺方法/缺 entry
-  // 的旧宿主形态）；timeoutImpl 允许驱动 boot 重试链（缺省 no-op，既有测试语义
-  // 不变——entry 缺席重试在缺省桩下不推进，负相测试显式注入同步实现）。
+  // 的旧宿主形态）。timeoutImpl 是 MAINT-051 之前的遗留观测面（boot 重试当时经
+  // ctx.timeout 驱动）；插件现改用普通 setTimeout，测试用 node:test mock timers
+  // 驱动。withoutTimeout=true 移除 ctx.timeout，证明插件不再依赖该表面。
   const settings = options.settingsImpl ?? builtInSettings
   state.settings = settings
   /** 内存 webServer 桩：register 捕获 path -> handler；disposer 只卸载自己注册的处理器。 */
@@ -299,11 +313,13 @@ export function makeCtx(options = {}) {
       // 既有 0.2.1 路径用例（无 AgentModel）不受影响。
       return options.services?.[key]
     },
-    effect(fn) {
-      return fn()
+    effect(fn, label) {
+      const dispose = fn()
+      state.effects.push({ label, dispose })
+      return dispose
     },
     on(eventName, callback) {
-      /** 记录事件处理器（agent/request、agent/request-error、llm/stream、settings 候选名），测试驱动真实钩子路径。 */
+      /** 记录事件处理器（agent/request、agent/request-error legacy、agent/request-finish、llm/stream、settings 候选名），测试驱动真实钩子路径。 */
       state.handlers.set(eventName, callback)
     },
     inject(dependencies, callback) {
@@ -376,6 +392,7 @@ export function makeCtx(options = {}) {
     state.provideWebServer(impl ?? makeWebServer())
   }
   if (options.withoutInject === true) delete ctx.inject
+  if (options.withoutTimeout === true) delete ctx.timeout
   return { ctx, state }
 }
 

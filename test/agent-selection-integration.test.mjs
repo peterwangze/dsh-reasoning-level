@@ -8,6 +8,8 @@ function fakeAgent(initial, options = {}) {
   return {
     id: options.id ?? 'root-agent',
     calls,
+    ...(options.session !== undefined ? { session: options.session } : {}),
+    ...(options.options !== undefined ? { options: options.options } : {}),
     model: {
       current: () => selection,
       select: (next) => {
@@ -110,4 +112,98 @@ test('MAINT-042: explicit subagent effort is not overridden by status event', as
   await mount(ctx)
   state.handlers.get('agent/status')({ status: 'running', agent: child })
   assert.equal(child.calls.length, 0, '子 agent 显式 low 必须保留')
+})
+
+// ── MAINT-051：0.4.0-rc.1 AgentRegistry 无 roots()（0.2.1-rc.3 起移除）────────
+// 旧 isRootAgent 在 roots() 缺席时退回 list.includes(agent)（恒真）→ 子 agent
+// 被误判 root，首见即覆盖显式 effort。下面用 0.4 形状（只有 list()）的注册表
+// 与 dsh-subagent 真实 child header/options 形状锚定修复。
+test('MAINT-051: registry with list() only (0.4 shape) → root aligns; child explicit effort preserved on boot/status/created', async () => {
+  const root = fakeAgent(
+    { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+    { id: 'root', session: { header: { id: 'root' } } },
+  )
+  const child = fakeAgent(
+    { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low' },
+    {
+      id: 'child',
+      session: { header: { id: 'child', parentSession: 'root', origin: 'subagent', delegationDepth: 1 } },
+      options: { subagentDepth: 1 },
+    },
+  )
+  const agents = [root, child]
+  const { ctx, state } = makeCtx({
+    nsConfig: pluginConfig(),
+    services: { agents: { list: () => [...agents] } }, // 0.4.0-rc.1：无 roots()
+  })
+  await mount(ctx)
+  // root：无子会话标记，按 root 首见对齐到 max
+  assert.deepEqual(root.calls, [{
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'max',
+  }])
+  // child：boot sweep + status(running) + created 都不得覆盖显式 low
+  assert.equal(child.calls.length, 0, 'boot sweep 后子 agent 显式 low 必须保留')
+  state.handlers.get('agent/status')({ status: 'running', agent: child })
+  assert.equal(child.calls.length, 0, 'status(running) 后子 agent 显式 low 必须保留')
+  state.handlers.get('agent/created')({ agent: child, source: 'subagent' })
+  assert.equal(child.calls.length, 0, 'created 后子 agent 显式 low 必须保留')
+
+  // boot 后新 root（仅 list 可见）在 status(running) 仍按 root 对齐
+  const lateRoot = fakeAgent(
+    { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+    { id: 'late-root', session: { header: { id: 'late-root' } } },
+  )
+  agents.push(lateRoot)
+  state.handlers.get('agent/status')({ status: 'running', agent: lateRoot })
+  assert.deepEqual(lateRoot.calls, [{
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'max',
+  }])
+})
+
+test('MAINT-051: child without explicit effort gets default max (missing-effort only) under list()-only registry', async () => {
+  const child = fakeAgent(
+    { provider: 'deepseek-account', model: 'deepseek-flash' }, // reasoningEffort undefined
+    {
+      id: 'child-no-effort',
+      session: { header: { id: 'child-no-effort', parentSession: 'root', origin: 'subagent', delegationDepth: 1 } },
+    },
+  )
+  const { ctx, state } = makeCtx({
+    nsConfig: pluginConfig(),
+    services: { agents: { list: () => [child] } },
+  })
+  await mount(ctx)
+  assert.deepEqual(child.calls, [{
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'max',
+  }], '子 agent 仅在缺少显式 effort 时补缺省')
+
+  // 已被补齐后，后续 status 不再重复覆盖（缺省补一次即可）
+  state.handlers.get('agent/status')({ status: 'running', agent: child })
+  assert.equal(child.calls.length, 1)
+})
+
+test('MAINT-051: options.subagentDepth > 0 alone identifies child (runtime depth, header not yet populated)', async () => {
+  const child = fakeAgent(
+    { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low' },
+    {
+      id: 'child-depth',
+      // 模拟 agent/created 早期 header 尚无子会话标记，仅 options 携带运行期深度
+      session: { header: { id: 'child-depth' } },
+      options: { subagentDepth: 2 },
+    },
+  )
+  const { ctx, state } = makeCtx({
+    nsConfig: pluginConfig(),
+    services: { agents: { list: () => [child] } },
+  })
+  await mount(ctx)
+  assert.equal(child.calls.length, 0, 'options.subagentDepth > 0 即子 agent，显式 low 必须保留')
+  state.handlers.get('agent/status')({ status: 'running', agent: child })
+  assert.equal(child.calls.length, 0)
 })
