@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.12.1 (2026-12-29)
+
+### Fixed
+- **DSH 0.4.0-rc.1：`timer` 服务迁移导致插件整块不激活（MAINT-051）**：0.4.0-alpha.2 起 timer 服务键改为 `std:timer`，静态注入旧 `timer` 会等待永不满足的依赖。插件静态 `inject` 现在只声明 `llm`；boot 重试改用自有 `setTimeout` + `ctx.effect` 清理，并加 `bootRetryDisposed` 守卫，确保 dispose 后在途 `applyLevel()` 晚到也不会再排重试。
+- **DSH 0.4.0-rc.1：`agent/request-error` 被 `agent/request-finish` 取代，自愈黑名单失效（MAINT-051）**：同时监听新旧事件并解析两代 payload（旧 `provider`/`failure` → 新 `config.provider/model`、`reason.failure`）。只有 `error`/`aborted` 且 `failure` 带明确 reasoning-effort 拒绝证据才写入会话黑名单；finish 与 `llm/stream` 两条路径共用同一判定，普通取消不记；所有 handler 保持 `next()` 调用链。
+- **DSH 0.4.0-rc.1：子 agent 被误当根会话，显式推理档位被覆盖**：`AgentRegistry.roots()` 自 0.2.1-rc.3 起已移除，旧回退 `list.includes(agent)` 恒为真。现在无 `roots()` 时按 `session.header.origin === 'subagent'`、`delegationDepth > 0` 或 `options.subagentDepth > 0` 判子会话：有显式 effort 不覆盖，缺省才补全；旧宿主有 `roots()` 时保持原行为。
+- **host-doctor 对 0.4.0 的契约探针适配（FEAT-012）**：#2 事件名按 `HOST_EVENT_CONTRACT` 半开窗口选择（旧 `agent/request-error` / 新 `agent/request-finish`）；#6 同时识别 `@deepseek-ai/dsh-agent/lib/index.js` 的 effort schema 新位置；#12 识别 `dsh-agent` 的 `AgentModel`（`current/select`）并保留 0.2.1 legacy 分支；探针锚只认运行时入口 `lib/index.js`，不被 `lib/types` 或 `typert.host.js` 元数据副本假绿。
+
+### Added
+- **host-doctor 第 14 条探针**：校验 `HOST_SERVICES.serverInject` 每个静态注入键在目标宿主有真实服务提供者锚（`llm → dsh-llm 'super(ctx, "llm")'`；`timer`/`std:timer` 等未知键 fail-closed，防止静态注入静默阻断插件激活）。
+- **0.4.0-rc.1 契约夹具（第三代）**：`test/fixtures/host/0.4.0-rc.1.json`（175 张描述符，含 `models/catalog`、不含 `session/modelCatalog`）；三代夹具 ↔ 能力窗口互证，旧两代夹具保持通过；新增合成宿主树探针测试 33 条（总测试 448）。
+- README / VERIFICATION 更新到 0.4.0-rc.1 兼容矩阵、14 条探针、doctor 两代用法与未做真机加载验证的边界。
+
+### Notes
+- 版本 0.12.0 → 0.12.1（PATCH）。配置 schema 无变更；无数据迁移；`engines.dsh` 仍未声明。
+- **若 DSH 升级到 0.4.0 时已自动移除或停用旧版插件，发布后请重新安装/启用并完全退出重开 DSH。**
+- 质量依据：`node --test test/*.test.mjs` **448/448**；`client-smoke` OK；`host:doctor` 0.4.0-rc.1 活树 **P14/F0/D0/S0 exit 0**（`--strict` exit 0，`--json` 单行 schema host-doctor/2）、0.2.1-rc.2 基线 **P13/F0/D0/S1**（#13 预期 SKIP）exit 0；真实 Cordis 4.3.0 引擎探针证明仅注入 `llm` 时插件可激活、dispose 清理/race 安全、aborted 双路径一致；`npm pack` 14 文件。
+- 审查：MAINT-051 首轮 NEEDS_CHANGE（dispose 后重试排程）→ 返工 → **APPROVED_WITH_NOTES/0**；FEAT-012 首轮 APPROVED_WITH_NOTES（F1/F6 假绿风险）→ 返工 → **APPROVED_WITH_NOTES/0**；REL-018 发布审查 **APPROVED_WITH_NOTES/0**。
+- 验证边界：doctor 证据来自 0.4.0-rc.1 `app.asar` 提取树的静态契约验证；尚未在真实 0.4.0-rc.1 桌面进程内重新加载本插件做端到端金丝雀。
+
 ## 0.12.0 (2026-12-16)
 
 ### Fixed
